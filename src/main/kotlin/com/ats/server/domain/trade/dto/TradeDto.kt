@@ -100,6 +100,8 @@ data class HoldingRes(
     val autoQty: Long, val autoCost: BigDecimal,
     /** 자동매매분이 모의 실행 기록인지 */
     val simulated: Boolean,
+    /** 자동으로 팔 수 있는 종목인데 마지막 분석에서 판단하지 않았으면 그 이유. 이 동안은 매도 신호도 나오지 않는다. */
+    val sellSkippedReason: String?,
 )
 
 data class TodayRes(val buyAmount: BigDecimal, val orderCount: Int, val realizedProfit: BigDecimal, val positionCount: Int, val lossHalted: Boolean)
@@ -110,6 +112,8 @@ data class SignalRes(
     val status: SignalStatus, val statusReason: String?,
     /** 매도 신호인데 설정상 팔 수량이 없으면 false */
     val actionable: Boolean,
+    /** 자동으로 팔 수 있는 보유 종목인데 판단하지 않았으면 true */
+    val sellSkipped: Boolean,
 )
 
 data class SignalsRes(val baseDate: LocalDate?, val tradeDate: LocalDate?, val signals: List<SignalRes>)

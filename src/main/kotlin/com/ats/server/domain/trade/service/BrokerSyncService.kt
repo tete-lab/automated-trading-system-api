@@ -1,5 +1,6 @@
 package com.ats.server.domain.trade.service
 
+import com.ats.server.domain.trade.entity.Side
 import com.ats.server.domain.trade.entity.TradeMode
 import com.ats.server.domain.trade.rule.Position
 import java.time.DayOfWeek
@@ -23,6 +24,7 @@ import com.ats.server.infra.kiwoom.client.KiwoomSession
 import com.ats.server.infra.kiwoom.client.KiwoomTradeClient
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
+import java.math.BigDecimal
 import java.time.Clock
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -86,8 +88,10 @@ class BrokerSyncService(
             .filter { it.mode.sendsOrders }.map { it.orderDate }.toMutableSet().apply { add(today) }
 
         // 자동매매가 산 주식이 있으면, 동기화하지 못한 날에 직접 판 것이 있는지 그 날들의 내역도 본다.
+        // 끝나지 않은 주문도 그 사이 체결되어 사용자가 직접 팔았을 수 있다.
         val mode = if (account.isVirtual == "Y") TradeMode.MOCK else TradeMode.LIVE
-        val missedFrom = if (ledgers.load(accountId, mode, today).positions.isEmpty()) today
+        val ledger = ledgers.load(accountId, mode, today)
+        val missedFrom = if (ledger.positions.isEmpty() && ledger.open.isEmpty()) today
         else balances.findById(accountId).orElse(null)?.syncedAt?.toLocalDate() ?: LocalDate.MIN
         val oldest = today.minusDays(MAX_MISSED_DAYS)
         dates += generateSequence(maxOf(missedFrom, oldest)) { it.plusDays(1) }.takeWhile { it < today }.filter { it.dayOfWeek < DayOfWeek.SATURDAY }
@@ -156,10 +160,14 @@ class BrokerSyncService(
     ): List<Pair<Position, String>> {
         val ledger = ledgers.load(accountId, mode, now.toLocalDate())
         val positions = ledger.positions.values.filter { it.stockCode !in ledger.stops }
-        if (positions.isEmpty()) return emptyList()
+        // 못 본 날이 있는데 결과를 모르는 매수는, 나중에 체결로 밝혀져도 그 사이 직접 판 것을 알 수 없으므로 지금 멈춘다.
+        val unknownBuys = if (!unseenDays) emptyList() else ledger.open
+            .filter { it.side == Side.BUY && it.orderDate < now.toLocalDate() && it.stockCode !in ledger.positions && it.stockCode !in ledger.stops }
+            .distinctBy { it.stockCode }.map { Position(it.stockCode, it.stockName, 0, BigDecimal.ZERO) to UNSEEN }
+        if (positions.isEmpty()) return unknownBuys
         val held = balance.holdings.associate { it.stockCode to it.qty }
         val orders = tradeOrders.findAllByAccountIdAndModeOrderByIdAsc(accountId, mode).groupBy { it.stockCode }
-        return positions.mapNotNull { position ->
+        return unknownBuys + positions.mapNotNull { position ->
             val qty = held[position.stockCode] ?: 0
             val ours = orders.getValue(position.stockCode)
             val vanished = ours.any { order ->
@@ -168,7 +176,7 @@ class BrokerSyncService(
             // 방금 체결된 주문은 잔고에 늦게 나타날 수 있다. 그동안에도 실제 매도가능수량보다 많이 팔지는 않는다.
             val settling = ours.any { it.status.open || it.updatedAt > now.minusMinutes(SETTLE_MINUTES) }
             when {
-                unseenDays -> "${MAX_MISSED_DAYS}일 넘게 키움과 동기화하지 못해, 그 사이 직접 판 것이 있는지 확인할 수 없습니다."
+                unseenDays -> UNSEEN
                 vanished -> "자동매매가 낸 주문이 키움 주문내역에서 사라졌습니다. 모의투자를 초기화했거나 다른 계좌일 수 있습니다."
                 qty < position.qty && !settling -> "자동매매가 산 수량은 ${position.qty}주인데 키움 잔고는 ${qty}주입니다. 모의투자 초기화, 출고, 액면병합 등을 확인하세요."
                 else -> null
@@ -195,6 +203,7 @@ class BrokerSyncService(
 
     companion object {
         private const val MAX_MISSED_DAYS = 31L
+        private const val UNSEEN = "${MAX_MISSED_DAYS}일 넘게 키움과 동기화하지 못해, 그 사이 직접 판 것이 있는지 확인할 수 없습니다."
         private const val SETTLE_MINUTES = 2L
     }
 }

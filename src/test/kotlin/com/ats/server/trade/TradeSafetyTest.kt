@@ -4,8 +4,10 @@ import com.ats.server.AutomatedTradingSystemApiApplication
 import com.ats.server.domain.account.repository.MemberAccountRepository
 import com.ats.server.domain.stock.service.TechnicalIndicators
 import com.ats.server.domain.trade.entity.*
+import com.ats.server.domain.trade.repository.TradePositionStopRepository
 import com.ats.server.global.config.TradeSchemaCheck
 import com.ats.server.infra.kiwoom.client.KiwoomTradeClient
+import com.ats.server.support.FakeBrokers
 import com.ats.server.support.FakeBrokers.OrderBehavior
 import com.ats.server.support.TradeFixture
 import com.ats.server.support.TradeFixture.Companion.BASE_DATE
@@ -28,6 +30,7 @@ import kotlin.test.assertTrue
 class TradeSafetyTest : TradeTestBase() {
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var schema: TradeSchemaCheck
+    @Autowired lateinit var stopRepository: TradePositionStopRepository
     @Autowired lateinit var kiwoom: KiwoomTradeClient
     @Autowired lateinit var accountRepository: MemberAccountRepository
     private val base get() = "/api/v1/trade/accounts/$accountId"
@@ -522,5 +525,139 @@ class TradeSafetyTest : TradeTestBase() {
             assertEquals(1, sells().size, "$behavior")
             assertEquals(OrderStatus.UNKNOWN, orders.findAll().last().status, "$behavior")
         }
+    }
+
+    // ---------- 3차 검토에서 나온 것 ----------
+
+    /** 매수가 끝나지 않은 채 서버가 꺼지고, 그 사이 전부 체결된다. 주문 수량을 돌려준다. */
+    private fun buyThenOff(behavior: OrderBehavior, status: OrderStatus): Long {
+        goldenSignal()
+        fake.behavior = behavior
+        executor.run(accountId)
+        fake.behavior = OrderBehavior.FILL
+        assertEquals(status, order().status)
+        fake.fillOpenOrders()
+        return order().qty
+    }
+
+    /** 서버가 꺼진 날 사용자가 자동매매분을 직접 팔고 자기 돈으로 다시 샀다. */
+    private fun manualSwap(qty: Long, day: Long) {
+        fake.manual(GOLD, "매도", qty, TRADE_DATE.plusDays(day).atTime(11, 0))
+        fake.manual(GOLD, "매수", qty * 2, TRADE_DATE.plusDays(day).atTime(13, 0))
+    }
+
+    /** 서버가 다시 켜진 날 매도 신호가 있어도 사용자의 주식은 팔지 않는다. */
+    private fun assertNoSell(day: Long, previousOpenDay: Long) {
+        at(10, 1, day)
+        signals.deleteAll()
+        signal(GOLD, Decision.SELL, TRADE_DATE.plusDays(previousOpenDay))
+        executor.run(accountId)
+        at(10, 5, day)
+        executor.run(accountId)
+        assertEquals(0, sells().size, "사용자가 산 주식이다")
+    }
+
+    @Test
+    fun `3차 P2-1 접수 상태로 서버가 꺼진 날 직접 판 것도 반영한다`() {
+        manualSwap(buyThenOff(OrderBehavior.KEEP_OPEN, OrderStatus.ACCEPTED), day = 1)
+        assertNoSell(day = 2, previousOpenDay = 1)
+        assertEquals(OrderStatus.FILLED, order().status)
+    }
+
+    @Test
+    fun `3차 P2-1 확인 필요 상태로 서버가 꺼진 날 직접 판 것도 반영한다`() {
+        manualSwap(buyThenOff(OrderBehavior.ACCEPT_BUT_HANG, OrderStatus.UNKNOWN), day = 1)
+        assertNoSell(day = 2, previousOpenDay = 1)
+        assertEquals(OrderStatus.FILLED, order().status)
+    }
+
+    @Test
+    fun `3차 P2-1 여러 날 꺼져 있어도 그 사이 직접 판 것을 반영한다`() {
+        manualSwap(buyThenOff(OrderBehavior.KEEP_OPEN, OrderStatus.ACCEPTED), day = 5) // 6월 15일(월)
+        assertNoSell(day = 8, previousOpenDay = 7)
+    }
+
+    @Test
+    fun `3차 P2-1 일부 체결분을 다 판 뒤 꺼진 사이 나머지가 체결되어도 직접 판 것을 반영한다`() {
+        goldenSignal()
+        fake.behavior = OrderBehavior.KEEP_OPEN
+        executor.run(accountId)
+        val sent = fake.orders.single()
+        sent.filled = 1; sent.remaining -= 1; sent.filledPrice = sent.price
+        fake.holdings[GOLD] = FakeBrokers.Holding(1, "골든전자", sent.price)
+        fake.manual(GOLD, "매도", 1, clock.now.plusMinutes(1))
+        at(10, 5)
+        executor.run(accountId)
+        assertEquals(OrderStatus.PARTIAL, order().status)
+        fake.fillOpenOrders()
+        manualSwap(order().qty - 1, day = 1)
+        assertNoSell(day = 2, previousOpenDay = 1)
+    }
+
+    @Test
+    fun `3차 P2-1 지난 날을 읽다가 실패하면 다음에 그 날부터 다시 읽는다`() {
+        manualSwap(buyThenOff(OrderBehavior.KEEP_OPEN, OrderStatus.ACCEPTED), day = 1)
+        at(10, 0, day = 2)
+        val synced = balances.findById(accountId).get().syncedAt
+        var reads = 0
+        fake.before["kt00007"] = { if (++reads == 2) fake.kiwoomReadFails = true }
+        assertEquals(null, broker.sync(accountId))
+        assertEquals(synced, balances.findById(accountId).get().syncedAt)
+        fake.before.clear(); fake.kiwoomReadFails = false
+        assertNoSell(day = 2, previousOpenDay = 1)
+    }
+
+    @Test
+    fun `3차 P2-1 끝나지 않은 매수를 31일 넘게 못 봤으면 그 종목을 멈춘다`() {
+        manualSwap(buyThenOff(OrderBehavior.KEEP_OPEN, OrderStatus.ACCEPTED), day = 1)
+        at(10, 0, day = 40)
+        market.refreshCalendar()
+        assertNoSell(day = 40, previousOpenDay = 37)
+        assertEquals(GOLD, stopRepository.findAll().single().stockCode)
+    }
+
+    @Test
+    fun `3차 P2-1 31일 넘게 못 본 확인 필요 매수는 나중에 연결해도 팔지 않는다`() {
+        fake.clockSkewSeconds = -300 // 자동으로 맞춰지지 않아 사용자가 직접 연결한다
+        val qty = buyThenOff(OrderBehavior.ACCEPT_BUT_HANG, OrderStatus.UNKNOWN)
+        val number = fake.orders.single().no
+        manualSwap(qty, day = 1)
+        at(10, 0, day = 40)
+        market.refreshCalendar()
+        executor.run(accountId)
+        assertEquals(200, call("POST", "$base/orders/${order().id}/link", login(), mapOf("orderNo" to number)).first)
+        assertEquals(OrderStatus.FILLED, order().status)
+        assertNoSell(day = 40, previousOpenDay = 37)
+    }
+
+    @Test
+    fun `3차 P2-2 자동매매 보유 종목을 판단하지 않으면 보유 종목과 신호에 이유를 알린다`() {
+        bought(GOLD, 3, 10_000, BASE_DATE.minusDays(1))
+        fake.holdings[GOLD] = FakeBrokers.Holding(3, "거래정지전자", 10_000)
+        fake.holdings[FLAT] = FakeBrokers.Holding(5, "직접산전자", 10_000)
+        fixture.stock(FLAT, "직접산전자", TradeFixture.flat(), 500_000)
+        fake.zeroVolumeDays[FLAT] = setOf(BASE_DATE.minusDays(1))
+        val signal = analyzeHalted(TradeFixture.flat(), 50..55)
+        broker.sync(accountId)
+        stopRepository.deleteAll() // 처음 동기화라 멈춘 것을 치운다
+        assertEquals(Decision.EXCLUDED, signal.decision)
+        signalService.analyze(accountId)
+
+        val token = login()
+        fun skipped() = call("GET", base, token).second["holdings"].associate { it["stockCode"].asText() to it["sellSkippedReason"].textValue() }
+        fun skippedSignals() = call("GET", "$base/signals", token).second["signals"].filter { it["sellSkipped"].asBoolean() }.map { it["stockCode"].asText() }
+        assertEquals(mapOf(GOLD to signal.reason, FLAT to null), skipped(), "자동으로 팔지 않는 종목에는 띄우지 않는다")
+        assertEquals(listOf(GOLD), skippedSignals())
+
+        settings.findById(accountId).get().let { it.sellScope = SellScope.ALL; settings.save(it) }
+        assertEquals(setOf(GOLD, FLAT), skippedSignals().toSet())
+        assertEquals(2, skipped().values.filterNotNull().size)
+
+        // 판단할 수 있게 되면 사라진다
+        settings.findById(accountId).get().let { it.sellScope = SellScope.AUTO_ONLY; settings.save(it) }
+        fake.zeroVolumeDays.clear()
+        signalService.analyze(accountId)
+        assertEquals(emptyList(), skippedSignals())
+        assertEquals(null, skipped()[GOLD])
     }
 }

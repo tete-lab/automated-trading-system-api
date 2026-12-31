@@ -4,6 +4,9 @@ import com.ats.server.domain.trade.repository.TradePositionStopRepository
 import com.ats.server.domain.trade.repository.TradeOrderRepository
 import com.ats.server.domain.trade.entity.TradePositionStop
 import com.ats.server.domain.trade.entity.OrderStatus
+import com.ats.server.domain.trade.entity.TradeOrder
+import com.ats.server.domain.trade.entity.Side
+import com.ats.server.domain.trade.entity.OrderType
 import com.ats.server.domain.trade.entity.TradeMode
 import com.ats.server.domain.trade.entity.TradeSetting
 import com.ats.server.domain.trade.repository.TradeSettingRepository
@@ -59,6 +62,15 @@ class DemoData {
 
         val id = account.memberAccountId!!
         settings.save(TradeSetting(id, TradeMode.MOCK, updatedAt = clock.now).apply { dailyBuyAmount = 2_000_000 })
+        broker.sync(id)
+        // 거래정지가 풀린 지 얼마 안 된 자동매매 보유 종목: 자동 매도를 판단하지 않는다고 알려야 한다
+        fixture.stock("900040", "가상거래재개제약", TradeFixture.flat(12_000), 50_000, lastDate = base)
+        fake.zeroVolumeDays["900040"] = TradeFixture.tradingDays(20, base).take(5).toSet()
+        fake.holdings["900040"] = Holding(10, "가상거래재개제약", 12_500)
+        orders.save(TradeOrder(
+            accountId = id, mode = TradeMode.MOCK, signalId = 0, idempotencyKey = "demo-halted", stockCode = "900040", stockName = "가상거래재개제약", side = Side.BUY, orderType = OrderType.LIMIT,
+            qty = 10, price = 12_500.toBigDecimal(), reason = "", status = OrderStatus.FILLED, orderDate = base, requestedAt = base.atTime(10, 0), filledQty = 10, filledPrice = 12_500.toBigDecimal(), updatedAt = base.atTime(10, 0),
+        ))
         broker.sync(id)
         signals.analyze(id)
         executor.run(id)
