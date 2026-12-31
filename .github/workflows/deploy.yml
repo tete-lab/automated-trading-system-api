@@ -31,5 +31,16 @@ jobs:
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
             cd /home/ubuntu/automated-trading-system-api
-            docker compose down
-            docker compose up --build -d
+            set -e
+            # 환경변수가 빠졌거나 빌드가 실패하면, 돌고 있는 서버를 내리지 않고 여기서 멈춘다.
+            docker compose config -q
+            docker compose build
+            docker compose up -d
+            # 새 서버가 인증 없는 요청을 401로 거절하면 정상 기동으로 본다. (최대 2분)
+            for i in $(seq 1 24); do
+              code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8002/api/v1/auth/me || true)
+              if [ "$code" = "401" ]; then echo "서버 기동 확인"; exit 0; fi
+              sleep 5
+            done
+            echo "서버가 뜨지 않았습니다. 서버에서 docker logs ats-backend 를 확인하세요."
+            exit 1

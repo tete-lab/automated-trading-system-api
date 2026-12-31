@@ -2,8 +2,7 @@ plugins {
 	kotlin("jvm") version "1.9.25" // 혹은 사용중인 최신 버전 (2.x는 아직 베타일 수 있음)
 	kotlin("plugin.spring") version "1.9.25"
 	kotlin("plugin.jpa") version "1.9.25"
-	// 중요: Spring Boot 4.0.1은 아직 없습니다. 최신 안정 버전인 3.4.1로 변경합니다.
-	id("org.springframework.boot") version "3.4.1"
+	id("org.springframework.boot") version "3.5.16"
 	id("io.spring.dependency-management") version "1.1.7"
 }
 
@@ -35,7 +34,11 @@ dependencies {
 	implementation("com.fasterxml.jackson.module:jackson-module-kotlin")
 
 	// Swagger
-	implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:2.3.0")
+	implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:2.10.3")
+
+	// 인증 (로그인 토큰 발급/검증)
+	implementation("org.springframework.boot:spring-boot-starter-security")
+	implementation("org.springframework.boot:spring-boot-starter-oauth2-resource-server")
 
 	// Validation
 	implementation("org.springframework.boot:spring-boot-starter-validation")
@@ -59,6 +62,8 @@ dependencies {
 	// Test
 	testImplementation("org.springframework.boot:spring-boot-starter-test")
 	testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
+	testImplementation("org.springframework.security:spring-security-test")
+	testRuntimeOnly("com.h2database:h2") // 테스트와 로컬 확인용. 운영 jar에는 들어가지 않는다.
 	testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     implementation(kotlin("stdlib"))
 }
@@ -80,6 +85,8 @@ allOpen {
 
 tasks.withType<Test> {
 	useJUnitPlatform()
+	// 개발자 PC의 application.yml(원격 DB, 실제 키)을 읽지 않도록 테스트 전용 설정만 사용한다.
+	systemProperty("spring.config.location", "classpath:/ats-test.yml")
 }
 
 // build.gradle.kts 맨 아래에 추가

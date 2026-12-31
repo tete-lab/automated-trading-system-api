@@ -19,11 +19,7 @@ class KrxKosdaqClient (
 
     val url = "$baseUrl/sto/stk_bydd_trd"
 
-    private fun getApiKey(): String {
-        val configRes = sysConfigService.getConfig("KRX_API_KEY")
-        return configRes.configValue
-            ?: throw RuntimeException("시스템 설정에 [KRX_KEY] 값이 비어있습니다.")
-    }
+    private fun getApiKey(): String = sysConfigService.getRequiredValue("KRX_API_KEY")
 
     fun fetchKosdaqPrices(targetDate: String): KrxKosdaqDailyRes? {
 

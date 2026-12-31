@@ -154,7 +154,7 @@ class KisClient(
     }
 
     private fun maskSensitiveData(input: String): String {
-        return input.replace(Regex("(appkey|secretkey|token)=[^,)]+"), "$1=****")
+        return input.replace(Regex("(appkey|appsecret|secretkey|token)=[^,)]+"), "$1=****")
     }
 
 

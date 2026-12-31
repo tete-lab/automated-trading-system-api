@@ -30,5 +30,9 @@ data class SysConfigRes(
     val configCode: String,
     val configValue: String?,
     val descTxt: String?,
-    val updatedAt: String?
+    val updatedAt: String?,
+    @field:Schema(description = "비밀값이면 true. 이때 configValue는 항상 null입니다.")
+    val secret: Boolean,
+    @field:Schema(description = "값이 등록되어 있는지 여부")
+    val hasValue: Boolean
 )

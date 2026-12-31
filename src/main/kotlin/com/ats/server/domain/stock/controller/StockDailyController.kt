@@ -34,6 +34,10 @@ class StockDailyController(
         return ResponseEntity.ok(stockDailyService.getDailyList(stockCode, startDate, endDate))
     }
 
+    @Operation(summary = "최근 기준일 조회", description = "시세가 저장된 가장 최근 날짜입니다. 데이터가 없으면 null입니다.")
+    @GetMapping("/latest-date")
+    fun getLatestDate(): Map<String, LocalDate?> = mapOf("baseDate" to stockDailyService.getLatestBaseDate())
+
     @Operation(summary = "매수 추천 Top 100 조회", description = "기준일에 골든크로스가 발생한 종목을 RSI 오름차순으로 100개 조회합니다.")
     @GetMapping("/recommend/buy")
     fun getBuyRecommendations(

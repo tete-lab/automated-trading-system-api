@@ -53,7 +53,7 @@ class StockDailyService(
      */
      fun getApiToken(apiName: String): String {
 //        if (cachedToken == null) {
-            log.info(">>> 키움 API 토큰이 메모리에 없어 DB에서 발급받습니다.")
+            log.info(">>> $apiName API 토큰을 DB에서 확인합니다.")
             val req = TokenFindReq(null, apiName)
             // DB 조회 or API 발급
             val res = tokenService.getValidToken(req)
@@ -70,6 +70,9 @@ class StockDailyService(
         )
         return list.map { toRes(it) }
     }
+
+    // 화면에서 기준일로 쓸, 데이터가 있는 가장 최근 날짜
+    fun getLatestBaseDate(): LocalDate? = stockDailyRepository.findLatestBaseDate()
 
     // 매수 추천: 골든크로스(1) + RSI 오름차순 Top 100
     fun getGoldenCrossTop100(baseDate: LocalDate): List<StockDailyRes> {

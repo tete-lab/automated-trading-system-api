@@ -41,3 +41,9 @@ out/
 ### IntelliJ 등 기본 설정 아래에 추가 ###
 application.yml
 application.properties
+application-prd.yml
+application-secret.yml
+.env
+.env.*
+!.env.example
+.DS_Store

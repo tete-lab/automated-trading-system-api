@@ -16,7 +16,7 @@ class Member(
     var email: String,
 
     @Column(nullable = false, length = 200)
-    var password: String, // 실무에선 반드시 BCrypt 등으로 암호화해야 합니다.
+    var password: String, // BCrypt 해시. 예전 평문은 로그인하거나 SecretMigration을 돌리면 해시로 바뀐다.
 
     @Column(nullable = false, length = 50)
     var name: String,

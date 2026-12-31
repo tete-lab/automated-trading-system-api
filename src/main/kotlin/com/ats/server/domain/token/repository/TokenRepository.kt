@@ -5,6 +5,7 @@ import org.springframework.data.jpa.repository.JpaRepository
 
 interface TokenRepository : JpaRepository<Token, Long> {
     // 최신 토큰 순으로 정렬하여 첫 번째 값 조회
-    fun findFirstByMemberIdOrderByCreatedAtDesc(memberId: String?): Token?
-    fun findFirstByMemberIdOrApiNameOrderByCreatedAtDesc(memberId: String?, apiName: String?): Token?
+    // 증권사(apiName)와 주인(memberId)이 모두 맞아야 한다. 하나만 맞는 토큰을 쓰면 다른 증권사 토큰이 섞인다.
+    fun findFirstByApiNameAndMemberIdOrderByCreatedAtDesc(apiName: String, memberId: String): Token?
+    fun findFirstByApiNameAndMemberIdIsNullOrderByCreatedAtDesc(apiName: String): Token?
 }

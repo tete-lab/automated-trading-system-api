@@ -1,0 +1,31 @@
+# 테스트와 로컬 확인(bootTestRun) 전용. 메모리 DB만 쓰고, 외부 주소는 모두 연결되지 않는 곳으로 둔다.
+spring:
+  datasource:
+    url: jdbc:h2:mem:ats;MODE=MySQL;DB_CLOSE_DELAY=-1
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+ats:
+  scheduler:
+    enabled: false
+  encryption:
+    key: MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= # 테스트용 가짜 키
+jwt:
+  secret: test-only-not-a-real-secret-0123456789
+api:
+  main-api:
+    is-mock: "false"
+  public-data:
+    base-url: http://127.0.0.1:9/public-data
+  kiwoom:
+    base-url: http://127.0.0.1:9/kiwoom
+    mock-base-url: http://127.0.0.1:9/kiwoom-mock
+  krx:
+    base-url: http://127.0.0.1:9/krx
+  kis:
+    base-url: http://127.0.0.1:9/kis
+    mock-base-url: http://127.0.0.1:9/kis-mock
+mail:
+  username: sender@test.invalid
+  password: test-only
+  recipients: one@test.invalid, two@test.invalid

@@ -56,11 +56,17 @@ class ApiLogService(
     private fun toRes(entity: ApiLog) = ApiLogRes(
         logId = entity.logId!!,
         apiName = entity.apiName,
-        url = entity.url,
+        url = maskSecrets(entity.url),
         method = entity.method,
-        reqParams = entity.reqParams,
-        resBody = entity.resBody,
+        reqParams = maskSecrets(entity.reqParams),
+        resBody = maskSecrets(entity.resBody),
         statusCode = entity.statusCode,
         createdAt = entity.createdAt.toString()
     )
 }
+
+private val SECRET_FIELD =
+    Regex("""((?:app_?key|app_?secret|secret_?key|access_token|token|service_?key|auth_?key)"?\s*[:=]\s*"?)[^"&,}\s)]+""", RegexOption.IGNORE_CASE)
+
+/** 예전 로그에 남아 있을 수 있는 키와 토큰을 응답에서 가린다. */
+internal fun maskSecrets(text: String?): String? = text?.replace(SECRET_FIELD, "$1****")

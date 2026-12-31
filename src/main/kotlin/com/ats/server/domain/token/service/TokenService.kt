@@ -1,11 +1,12 @@
 package com.ats.server.domain.token.service
 
-import com.ats.server.domain.sysconfig.repository.SysConfigRepository
 import com.ats.server.domain.account.repository.MemberAccountRepository
+import com.ats.server.domain.sysconfig.service.SysConfigService
 import com.ats.server.domain.token.dto.TokenFindReq
 import com.ats.server.domain.token.dto.TokenRes
 import com.ats.server.domain.token.entity.Token
 import com.ats.server.domain.token.repository.TokenRepository
+import com.ats.server.global.error.BadRequestException
 import com.ats.server.infra.kis.client.KisClient
 import com.ats.server.infra.kiwoom.client.KiwoomClient
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -17,11 +18,24 @@ import org.springframework.transaction.annotation.Transactional
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
+/** 증권사. 이름은 token.api_name 컬럼에 저장되는 값과 같다. */
+enum class Broker {
+    KIS, KIWOOM;
+
+    companion object {
+        fun from(apiName: String?): Broker = entries.find { it.name == apiName }
+            ?: throw BadRequestException("지원하지 않는 증권사입니다. KIS 또는 KIWOOM을 지정하세요.")
+    }
+}
+
+data class AppKeys(val appKey: String, val secretKey: String) {
+    override fun toString() = "AppKeys(****)"
+}
 
 @Service
 class TokenService(
     private val tokenRepository: TokenRepository,
-    private val sysConfigRepository: SysConfigRepository,
+    private val sysConfigService: SysConfigService,
     private val memberAccountRepository: MemberAccountRepository,
     private val kiwoomClient: KiwoomClient,
     private val objectMapper: ObjectMapper,
@@ -29,143 +43,111 @@ class TokenService(
     private val kisClient: KisClient
 ) {
 
-    // 로거 설정
     private val log = LoggerFactory.getLogger(javaClass)
 
-    private val dateFormatter = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
-
-    /**
-     * 유효한 토큰 가져오기 (만료 시 자동 갱신)
-     * Input: TokenFindReq (memberId 포함)
-     * Output: TokenRes (Token 정보)
-     */
+    /** 증권사와 회원이 모두 일치하는 유효한 토큰을 돌려준다. 만료가 1시간 안쪽이면 새로 발급한다. */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     fun getValidToken(req: TokenFindReq): TokenRes {
-        // [수정됨] 입력값 전처리: "string"이나 공백이 들어오면 null(시스템 토큰)로 처리
-        val memberId: String? = if (req.memberId.isNullOrBlank() || req.memberId == "string") {
-            null
+        // "string"은 Swagger 기본 입력값이다. 비어 있으면 시스템(수집용) 토큰으로 처리한다.
+        val memberId = req.memberId?.takeUnless { it.isBlank() || it == "string" }
+        val broker = Broker.from(req.apiName)
+
+        val lastToken = if (memberId == null) {
+            tokenRepository.findFirstByApiNameAndMemberIdIsNullOrderByCreatedAtDesc(broker.name)
         } else {
-            req.memberId
-        }
-        val apiName: String? = req.apiName
-        val lastToken = tokenRepository.findFirstByMemberIdOrApiNameOrderByCreatedAtDesc(memberId,apiName)
-
-        // 1. 유효한 토큰이 있는지 확인 (만료 1시간 전까지 유효)
-        if (lastToken != null && lastToken.expiredDt.isAfter(LocalDateTime.now().plusHours(1))) {
-            return TokenRes.from(lastToken)
+            tokenRepository.findFirstByApiNameAndMemberIdOrderByCreatedAtDesc(broker.name, memberId)
         }
 
-        // 2. 만료 임박/경과 시 기존 토큰 폐기 (선택 사항이나 권장됨)
         if (lastToken != null) {
-            revokeToken(lastToken)
+            if (lastToken.expiredDt.isAfter(LocalDateTime.now().plusHours(1))) {
+                return TokenRes.from(lastToken)
+            }
+            // 한투 토큰은 폐기 요청 없이 만료되게 둔다. 최대 1시간이면 끝나고,
+            // 먼저 시작한 수집이 아직 그 토큰을 쓰고 있을 수 있기 때문이다.
+            if (broker == Broker.KIWOOM) revokeToken(lastToken) else tokenRepository.delete(lastToken)
         }
 
-        // 3. 새 토큰 발급
-        return issueNewToken(memberId, apiName)
+        return issueNewToken(memberId, broker)
     }
 
-    private fun issueNewToken(memberId: String?, apiName: String?): TokenRes {
-        val (appKey, secretKey) = getAppKeys(memberId, apiName)
+    private fun issueNewToken(memberId: String?, broker: Broker): TokenRes {
+        val keys = getAppKeys(memberId, broker)
 
-        var accessToken = ""
-        var expiredDt: LocalDateTime? = null
-        var tokenType = "Bearer"
-
-        // 날짜 포맷터 (한투는 "yyyy-MM-dd HH:mm:ss" 형식으로 옴)
-        val kisDateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-
-        // 2. 증권사별 API 호출 및 파싱 (필드명이 달라서 여기서 파싱해야 함)
-        when (apiName) {
-            "KIWOOM" -> {
-                // [키움증권]
-                val result = kiwoomClient.issueToken(appKey, secretKey)
-                val node = objectMapper.readTree(result.body) // JSON 문자열 파싱
-
-                // 키움 응답 필드명에 맞춰 추출 (예시)
-                accessToken = node.path("token").asText()
-                val expiredStr = node.path("expires_dt").asText()
-
-                // 키움 날짜 포맷에 맞춰 파싱 (기존 dateFormatter 사용)
-                expiredDt = LocalDateTime.parse(expiredStr, dateFormatter)
+        // 증권사마다 응답 필드 이름과 날짜 형식이 다르다.
+        val token = when (broker) {
+            Broker.KIWOOM -> {
+                val node = objectMapper.readTree(kiwoomClient.issueToken(keys.appKey, keys.secretKey).body)
+                Token(
+                    token = node.path("token").asText(),
+                    tokenType = "Bearer",
+                    expiredDt = parseExpiry(node.path("expires_dt").asText(), KIWOOM_DATE, broker),
+                    apiName = broker.name,
+                    memberId = memberId
+                )
             }
-
-            "KIS" -> { // 한국투자증권
-                // [한국투자증권]
-                val result = kisClient.issueToken(appKey, secretKey)
-                val node = objectMapper.readTree(result.body) // result.toString() 아님! .body 써야 함
-
-                // 한투 응답 필드명 (명세서 기준)
-                accessToken = node.path("access_token").asText()
-                val expiredStr = node.path("access_token_token_expired").asText() // "2026-01-01 12:00:00"
-
-                tokenType = node.path("token_type").asText("Bearer")
-
-                // 한투 전용 포맷터로 파싱
-                expiredDt = LocalDateTime.parse(expiredStr, kisDateFormatter)
+            Broker.KIS -> {
+                val node = objectMapper.readTree(kisClient.issueToken(keys.appKey, keys.secretKey).body)
+                Token(
+                    token = node.path("access_token").asText(),
+                    tokenType = node.path("token_type").asText("Bearer"),
+                    expiredDt = parseExpiry(node.path("access_token_token_expired").asText(), KIS_DATE, broker),
+                    apiName = broker.name,
+                    memberId = memberId
+                )
             }
-
-            else -> throw IllegalArgumentException("지원하지 않는 증권사입니다: $apiName")
         }
+        check(token.token.isNotBlank()) { "${broker.name} 토큰 발급 응답에 토큰이 없습니다." }
 
-        // DB 저장
-        val newTokenEntity = Token(
-            token = accessToken,
-            tokenType = tokenType,
-            expiredDt = expiredDt,
-            memberId = memberId,
-            apiName = apiName
-        )
-        tokenRepository.save(newTokenEntity)
-
-        // DTO 반환
-        return TokenRes(
-            token = accessToken,
-            tokenType = tokenType,
-            expiredDt = expiredDt,
-            apiName = apiName
-        )
+        return TokenRes.from(tokenRepository.save(token))
     }
 
+    private fun parseExpiry(value: String, format: DateTimeFormatter, broker: Broker): LocalDateTime {
+        check(value.isNotBlank()) { "${broker.name} 토큰 발급에 실패했습니다. 등록된 앱 키를 확인하세요." }
+        return LocalDateTime.parse(value, format)
+    }
+
+    /** 토큰을 발급한 증권사에 폐기를 요청하고 DB에서 지운다. */
     fun revokeToken(tokenEntity: Token) {
         try {
-            val (appKey, secretKey) = getAppKeys(tokenEntity.memberId, tokenEntity.apiName)
-            // Client 호출
-            kiwoomClient.revokeToken(appKey, secretKey, tokenEntity.token)
+            val broker = Broker.from(tokenEntity.apiName)
+            val keys = getAppKeys(tokenEntity.memberId, broker)
+            when (broker) {
+                Broker.KIWOOM -> kiwoomClient.revokeToken(keys.appKey, keys.secretKey, tokenEntity.token)
+                Broker.KIS -> kisClient.revokeToken(keys.appKey, keys.secretKey, tokenEntity.token)
+            }
         } catch (e: Exception) {
-            // 폐기 실패해도 DB 삭제는 진행하거나 로그만 남김
-            log.info("토큰 폐기 API 호출 실패 (이미 만료되었을 수 있음): ${e.message}")
+            // 이미 만료된 토큰이면 실패할 수 있다. DB에서는 그대로 지운다.
+            log.info("토큰 폐기 API 호출 실패 (이미 만료되었을 수 있음): ${e.javaClass.simpleName}")
         }
-
-        // DB 삭제
         tokenRepository.delete(tokenEntity)
     }
 
-    fun getAppKeys(memberId: String?,apiName: String?): Pair<String, String> {
-        return (if (memberId == null) {
-            var appKeyValue = ""
-            var appSecretValue = ""
-            if(apiName.equals("KIWOOM")){
-                appKeyValue =  "MAIN_KIWOOM_APP_KEY"
-                appSecretValue = "MAIN_KIWOOM_APP_SECRET"
-                if(isMock) {
-                    appKeyValue = "MOCK_KIWOOM_APP_KEY"
-                    appSecretValue = "MOCK_KIWOOM_APP_SECRET"
-                }
-            }else{
-                appKeyValue =  "MAIN_KIS_APP_KEY"
-                appSecretValue = "MAIN_KIS_APP_SECRET"
-                if(isMock) {
-                    appKeyValue = "MOCK_KIS_APP_KEY"
-                    appSecretValue = "MOCK_KIS_APP_SECRET"
-                }
-            }
+    fun getAppKeys(memberId: String?, apiName: String?): AppKeys = getAppKeys(memberId, Broker.from(apiName))
 
-            val appKey = sysConfigRepository.findById(appKeyValue).orElseThrow().configValue
-            val secretKey = sysConfigRepository.findById(appSecretValue).orElseThrow().configValue
-            Pair(appKey, secretKey)
-        } else {
-            val appKey = memberAccountRepository.findById(memberId.toLong()).orElseThrow().apiKey
-            var secretKey = memberAccountRepository.findById(memberId.toLong()).orElseThrow().secretKey
-        }) as Pair<String, String>
+    private fun getAppKeys(memberId: String?, broker: Broker): AppKeys =
+        if (memberId == null) systemKeys(broker) else memberKeys(memberId, broker)
+
+    private fun systemKeys(broker: Broker): AppKeys {
+        val prefix = "${if (isMock) "MOCK" else "MAIN"}_${broker.name}"
+        return AppKeys(
+            appKey = sysConfigService.getRequiredValue("${prefix}_APP_KEY"),
+            secretKey = sysConfigService.getRequiredValue("${prefix}_APP_SECRET")
+        )
+    }
+
+    private fun memberKeys(memberId: String, broker: Broker): AppKeys {
+        // 회원 계좌에는 키움 키만 등록한다. 시세용 한투 키는 시스템 설정에 있다.
+        if (broker != Broker.KIWOOM) throw BadRequestException("회원 계좌 키는 키움만 지원합니다.")
+        val id = memberId.toLongOrNull() ?: throw BadRequestException("회원 번호가 올바르지 않습니다.")
+        val accounts = memberAccountRepository.findAllByMemberMemberId(id)
+            .filter { it.isActive == "Y" && !it.apiKey.isNullOrBlank() && !it.secretKey.isNullOrBlank() }
+        if (accounts.isEmpty()) throw BadRequestException("API 키가 등록된 활성 계좌가 없습니다.")
+        if (accounts.size > 1) throw BadRequestException("API 키가 등록된 활성 계좌가 여러 개입니다. 하나만 활성으로 두세요.")
+        return AppKeys(accounts.single().apiKey!!, accounts.single().secretKey!!)
+    }
+
+    companion object {
+        private val KIWOOM_DATE = DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
+        private val KIS_DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     }
 }

@@ -1,0 +1,29 @@
+# 로컬 개발용. 비밀값은 여기에 쓰지 말고 환경변수(.env.example 참고)로 넣는다.
+spring:
+  datasource:
+    url: ${LOCAL_DB_URL:jdbc:mysql://localhost:3306/ats_db?serverTimezone=Asia/Seoul&characterEncoding=UTF-8}
+    username: ${LOCAL_DB_USERNAME:ats_user}
+    password: ${LOCAL_DB_PASSWORD:}
+  jpa:
+    hibernate:
+      ddl-auto: update # 로컬 DB에서만 허용된다 (StartupGuard)
+
+ats:
+  scheduler:
+    enabled: false # 로컬에서 실제 수집과 메일 발송이 돌지 않게 한다
+  swagger:
+    public: true
+
+api:
+  main-api:
+    is-mock: "true"
+  public-data:
+    base-url: https://apis.data.go.kr/1160100/service/GetStockSecuritiesInfoService
+  kiwoom:
+    base-url: https://api.kiwoom.com
+    mock-base-url: https://mockapi.kiwoom.com
+  krx:
+    base-url: https://data-dbg.krx.co.kr/svc/apis
+  kis:
+    base-url: https://openapi.koreainvestment.com:9443
+    mock-base-url: https://openapivts.koreainvestment.com:29443

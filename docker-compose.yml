@@ -8,8 +8,18 @@ services:
       - "8002:8080"  # 호스트:8002 -> 컨테이너:8080
     restart: always
     environment:
-      - SPRING_PROFILES_ACTIVE=prd
-      - TZ=Asia/Seoul
+      SPRING_PROFILES_ACTIVE: prd
+      TZ: Asia/Seoul
+      # 비밀값은 서버의 .env 파일에서 읽는다 (.env.example 참고). 없으면 컨테이너를 만들지 않고 멈춘다.
+      JWT_SECRET: ${JWT_SECRET:?서버의 .env 파일에 JWT_SECRET 값이 필요합니다}
+      ATS_ENCRYPTION_KEY: ${ATS_ENCRYPTION_KEY:?서버의 .env 파일에 ATS_ENCRYPTION_KEY 값이 필요합니다}
+      MAIL_USERNAME: ${MAIL_USERNAME:?서버의 .env 파일에 MAIL_USERNAME 값이 필요합니다}
+      MAIL_PASSWORD: ${MAIL_PASSWORD:?서버의 .env 파일에 MAIL_PASSWORD 값이 필요합니다}
+      MAIL_RECIPIENTS: ${MAIL_RECIPIENTS:?서버의 .env 파일에 MAIL_RECIPIENTS 값이 필요합니다}
+      # 아래는 필요할 때만 넣는다.
+      ATS_ADMIN_EMAIL: ${ATS_ADMIN_EMAIL:-}
+      ATS_ADMIN_PASSWORD: ${ATS_ADMIN_PASSWORD:-}
+      ATS_DATA_MIGRATION: ${ATS_DATA_MIGRATION:-none}
     # [핵심] 서버의 파일을 컨테이너 내부로 연결 (Volume)
     volumes:
       # 호스트의 파일 경로 : 컨테이너 내부 경로

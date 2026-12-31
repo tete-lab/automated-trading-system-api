@@ -4,6 +4,7 @@ import com.ats.server.domain.stock.service.StockDailyCollector
 import com.ats.server.domain.stock.service.StockDailyService
 import com.ats.server.domain.stock.service.StockEmailService
 import com.ats.server.global.notification.TelegramService
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import org.slf4j.LoggerFactory
@@ -14,7 +15,8 @@ class StockDataScheduler(
     private val stockDailyCollector: StockDailyCollector,
     private val stockDailyService: StockDailyService, // 토큰 발급용 서비스
     private val telegramService: TelegramService, // [추가] 서비스 주입
-    private val stockEmailService: StockEmailService
+    private val stockEmailService: StockEmailService,
+    @Value("\${mail.recipients:}") private val mailRecipients: List<String> // MAIL_RECIPIENTS, 쉼표로 구분
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
 
@@ -143,9 +145,9 @@ class StockDataScheduler(
         try {
             val today = LocalDate.now()
 
-            val userEmails = listOf("ktgstar@gmail.com", "sycop78@gmail.com")
+            check(mailRecipients.isNotEmpty()) { "메일 받는 사람이 없습니다. MAIL_RECIPIENTS 환경변수를 설정하세요." }
             // 이메일 발송 로직 호출 (받는 사람 이메일 지정)
-            stockEmailService.sendDailyRecommendationEmail(today, userEmails)
+            stockEmailService.sendDailyRecommendationEmail(today, mailRecipients)
 
             log.info(">>> [sendDailyRecommendationEmail - Scheduler] 이메일 발송 완료")
             telegramService.sendMessage("✅ [sendDailyRecommendationEmail - Scheduler] 이메일 발송이 완료되었습니다.")

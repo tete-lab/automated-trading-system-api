@@ -20,11 +20,7 @@ class PublicDataClient(
 ) {
     private val restClient = RestClient.create()
 
-    private fun getDecodingKey(): String {
-        val configRes = sysConfigService.getConfig("PUBLIC_DATA_DECODING_KEY")
-        return configRes.configValue
-            ?: throw RuntimeException("시스템 설정에 [PUBLIC_DATA_DECODING_KEY] 값이 비어있습니다.")
-    }
+    private fun getDecodingKey(): String = sysConfigService.getRequiredValue("PUBLIC_DATA_DECODING_KEY")
 
     /**
      * [수정됨] marketCategory 파라미터 추가 (Nullable)

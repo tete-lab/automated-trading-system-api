@@ -1,6 +1,7 @@
 package com.ats.server.domain.account.entity
 
 import com.ats.server.domain.member.entity.Member
+import com.ats.server.global.crypto.EncryptedStringConverter
 import com.ats.server.global.entity.BaseEntity
 import jakarta.persistence.*
 
@@ -29,10 +30,12 @@ class MemberAccount(
     @Column(name = "sell_rsi")
     var sellRsi: Int = 70,
 
-    @Column(name = "api_key", length = 200)
+    @Convert(converter = EncryptedStringConverter::class)
+    @Column(name = "api_key", length = 512)
     var apiKey: String? = null,
 
-    @Column(name = "secret_key", length = 200)
+    @Convert(converter = EncryptedStringConverter::class)
+    @Column(name = "secret_key", length = 512)
     var secretKey: String? = null,
 
     @Column(name = "is_virtual", length = 1)

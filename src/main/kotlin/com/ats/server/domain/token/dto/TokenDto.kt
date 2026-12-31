@@ -10,6 +10,14 @@ data class TokenFindReq(
     val apiName: String? = null
 )
 
+/** 관리자 화면용. 토큰 값은 넣지 않는다. */
+data class TokenStatusRes(
+    val apiName: String?,
+    @field:Schema(description = "만료일시")
+    val expiredDt: LocalDateTime
+)
+
+/** 서버 안에서만 쓴다. 컨트롤러 응답으로 내보내지 않는다. */
 data class TokenRes(
     @field:Schema(description = "Access Token")
     val token: String,
