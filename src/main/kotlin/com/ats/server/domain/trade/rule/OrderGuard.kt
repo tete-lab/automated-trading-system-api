@@ -153,20 +153,28 @@ object OrderGuard {
         val sellable = when {
             c.setting.mode.sendsOrders -> {
                 val available = c.brokerAvailable ?: return denied("HOLDING_UNKNOWN", "키움 보유 수량을 확인하지 못했습니다.")
-                if (c.setting.sellScope == SellScope.ALL) available else minOf(auto, available)
+                if (sellsOnlyAuto(c.setting, c.ledger, c.stockCode)) minOf(auto, available) else available
             }
+            sellsOnlyAuto(c.setting, c.ledger, c.stockCode) -> auto
             // 모의 실행에서는 실제 보유가 줄지 않으므로 이미 판 것으로 기록한 수량을 뺀다.
-            c.setting.sellScope == SellScope.ALL -> (c.brokerAvailable ?: 0) + auto - c.ledger.soldBeyondPosition(c.stockCode)
-            else -> auto
+            else -> (c.brokerAvailable ?: 0) + auto - c.ledger.soldBeyondPosition(c.stockCode)
         }
-        if (sellable < 1) {
-            return denied(
-                "NOTHING_TO_SELL",
-                if (c.setting.sellScope == SellScope.AUTO_ONLY) "자동매매가 산 수량이 없습니다." else "팔 수 있는 수량이 없습니다.",
-            )
-        }
+        if (sellable < 1) return nothingToSell(c.setting, c.ledger, c.stockCode)
         return GuardResult.Allowed(sellable, c.quote!!.price, c.setting.sellOrderType)
     }
+
+    /** 자동매매가 산 수량만 팔 종목인지. 제외한 종목은 매도 대상이 전체 보유여도 직접 산 주식을 팔지 않는다. */
+    fun sellsOnlyAuto(setting: TradeSetting, ledger: Ledger, stockCode: String): Boolean =
+        setting.sellScope == SellScope.AUTO_ONLY || stockCode in ledger.excluded
+
+    fun nothingToSell(setting: TradeSetting, ledger: Ledger, stockCode: String) = denied(
+        "NOTHING_TO_SELL",
+        when {
+            setting.sellScope == SellScope.AUTO_ONLY -> "자동매매가 산 수량이 없습니다."
+            stockCode in ledger.excluded -> "자동매매에서 제외한 종목이라, 다시 허용하기 전에는 자동매매가 새로 산 수량만 팝니다."
+            else -> "팔 수 있는 수량이 없습니다."
+        },
+    )
 
     private fun denied(code: String, message: String) = GuardResult.Denied(code, message)
 

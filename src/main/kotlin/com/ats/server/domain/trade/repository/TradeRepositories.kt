@@ -50,6 +50,7 @@ interface TradeOrderRepository : JpaRepository<TradeOrder, Long> {
 }
 
 interface TradePositionStopRepository : JpaRepository<TradePositionStop, Long> {
+    fun findAllByAccountId(accountId: Long): List<TradePositionStop>
     fun findAllByAccountIdAndMode(accountId: Long, mode: TradeMode): List<TradePositionStop>
     fun findAllByAccountIdAndReleasedAtIsNullOrderByStockName(accountId: Long): List<TradePositionStop>
     fun deleteAllByAccountId(accountId: Long)
@@ -57,6 +58,7 @@ interface TradePositionStopRepository : JpaRepository<TradePositionStop, Long> {
 
 interface TradeLogRepository : JpaRepository<TradeLog, Long> {
     fun findFirstBySignalIdAndLogDateAndModeAndCode(signalId: Long, logDate: LocalDate, mode: TradeMode, code: String): TradeLog?
+    fun findAllByAccountIdAndCode(accountId: Long, code: String): List<TradeLog>
     fun findAllByAccountIdOrderByLastAtDescIdDesc(accountId: Long, pageable: Pageable): List<TradeLog>
 }
 

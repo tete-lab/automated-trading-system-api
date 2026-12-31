@@ -40,7 +40,29 @@ class LedgerService(
     fun load(accountId: Long, mode: TradeMode, today: LocalDate): Ledger {
         val ours = orders.findAllByAccountIdAndModeOrderByIdAsc(accountId, mode)
         val costs = TradeCosts(if (mode == TradeMode.MOCK) mockFeeRate else feeRate, sellTaxRate)
-        return Ledger(ours, today, costs, if (mode.sendsOrders) manualSells(accountId, ours.mapNotNull { it.brokerOrderNo?.let { no -> it.orderDate to no } }.toSet()) else emptyList(), stops.findAllByAccountIdAndMode(accountId, mode))
+        val allStops = stops.findAllByAccountId(accountId)
+        return Ledger(
+            ours, today, costs, if (mode.sendsOrders) manualSells(accountId, ours.mapNotNull { it.brokerOrderNo?.let { no -> it.orderDate to no } }.toSet()) else emptyList(),
+            allStops.filter { it.mode == mode }, excluded(accountId, allStops),
+        )
+    }
+
+    /**
+     * 제외한 뒤 사용자가 다시 허용한 기록이 없는 종목. 직접 산 주식은 모드와 상관없이 사용자의 것이라 모드를 나누지 않는다.
+     * 허용은 trade_log에만 남는다. 그 기록이 없어지면 다시 팔지 않는 쪽이 된다.
+     */
+    private fun excluded(accountId: Long, allStops: List<TradePositionStop>): Set<String> {
+        val released = allStops.filter { it.releasedAt != null }.groupBy { it.stockCode }.mapValues { (_, rows) -> rows.maxOf { it.releasedAt!! } }
+        if (released.isEmpty()) return emptySet()
+        val allowed = logs.lastByStock(accountId, SELL_ALLOWED)
+        return released.filter { (code, at) -> allowed[code]?.isAfter(at) != true }.keys
+    }
+
+    /** 제외한 종목의 직접 산 주식도 다시 팔 수 있게 한다. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    fun allowSell(accountId: Long, mode: TradeMode, stockCode: String) {
+        val stockName = stops.findAllByAccountId(accountId).last { it.stockCode == stockCode }.stockName
+        logs.event(accountId, mode, SELL_ALLOWED, "$stockName: 직접 산 주식도 다시 자동으로 팔도록 허용했습니다.", stockCode)
     }
 
     /** 키움 주문내역 중 자동매매가 내지 않은 매도. 시각을 모르면 그날의 마지막으로 보아 장부를 줄인다. */
@@ -60,4 +82,9 @@ class LedgerService(
     @Transactional(propagation = Propagation.MANDATORY)
     fun stopAll(accountId: Long, mode: TradeMode, reason: String) =
         load(accountId, mode, LocalDate.now(clock)).positions.values.forEach { stop(accountId, mode, it.stockCode, it.stockName, reason) }
+
+    companion object {
+        /** LedgerService.excluded가 읽는 기록이라 지우거나 이름을 바꾸면 허용이 풀린다. */
+        private const val SELL_ALLOWED = "SELL_ALLOWED"
+    }
 }

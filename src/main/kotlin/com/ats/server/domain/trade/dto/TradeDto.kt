@@ -102,6 +102,8 @@ data class HoldingRes(
     val simulated: Boolean,
     /** 자동으로 팔 수 있는 종목인데 마지막 분석에서 판단하지 않았으면 그 이유. 이 동안은 매도 신호도 나오지 않는다. */
     val sellSkippedReason: String?,
+    /** 매도 대상이 전체 보유지만, 자동매매에서 제외한 종목이라 직접 산 수량은 팔지 않으면 true */
+    val sellExcluded: Boolean,
 )
 
 data class TodayRes(val buyAmount: BigDecimal, val orderCount: Int, val realizedProfit: BigDecimal, val positionCount: Int, val lossHalted: Boolean)

@@ -27,6 +27,8 @@ class Ledger(
     private val costs: TradeCosts = TradeCosts.NONE,
     manualSells: List<ManualSell> = emptyList(),
     stops: List<TradePositionStop> = emptyList(),
+    /** 사용자가 자동매매에서 제외하고 다시 허용하지 않은 종목. 매도 대상이 전체 보유여도 자동매매가 새로 산 수량만 판다. */
+    val excluded: Set<String> = emptySet(),
 ) {
     private sealed interface Event { val at: LocalDateTime }
     private class Trade(val order: TradeOrder) : Event {

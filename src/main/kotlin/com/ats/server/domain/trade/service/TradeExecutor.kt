@@ -6,7 +6,6 @@ import com.ats.server.domain.token.service.AccountTokenService
 import com.ats.server.domain.trade.entity.Decision
 import com.ats.server.domain.trade.entity.MarketDay
 import com.ats.server.domain.trade.entity.OrderStatus
-import com.ats.server.domain.trade.entity.SellScope
 import com.ats.server.domain.trade.entity.Side
 import com.ats.server.domain.trade.entity.SignalStatus
 import com.ats.server.domain.trade.entity.TradeMode
@@ -114,8 +113,8 @@ class TradeExecutor(
         val today = LocalDate.now(clock)
         val before = settings.findById(signal.accountId).orElseThrow()
         val ledgerBefore = ledgers.load(signal.accountId, before.mode, today)
-        if (side == Side.SELL && before.sellScope == SellScope.AUTO_ONLY && signal.stockCode !in ledgerBefore.positions) {
-            return deny(signal, before.mode, side, GuardResult.Denied("NOTHING_TO_SELL", "자동매매가 산 수량이 없습니다."))
+        if (side == Side.SELL && OrderGuard.sellsOnlyAuto(before, ledgerBefore, signal.stockCode) && signal.stockCode !in ledgerBefore.positions) {
+            return deny(signal, before.mode, side, OrderGuard.nothingToSell(before, ledgerBefore, signal.stockCode))
         }
         // 느린 조회는 잠그기 전에 끝낸다. 손실 계산용 시세는 이번 실행에서 한 번씩만 받는다.
         if (side == Side.BUY) ledgerBefore.quotesNeeded.forEach { code -> quotes.getOrPut(code) { market.quote(code) } }

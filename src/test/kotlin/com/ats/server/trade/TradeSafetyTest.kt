@@ -43,10 +43,10 @@ class TradeSafetyTest : TradeTestBase() {
         )
     )
 
-    private fun bought(code: String, qty: Long, price: Long, date: LocalDate, mode: TradeMode = TradeMode.MOCK): TradeOrder = orders.save(
+    private fun bought(code: String, qty: Long, price: Long, date: LocalDate, mode: TradeMode = TradeMode.MOCK, at: LocalDateTime = date.atTime(10, 0)): TradeOrder = orders.save(
         TradeOrder(
             accountId = accountId, mode = mode, signalId = 0, idempotencyKey = "old-$code", stockCode = code, stockName = code, side = Side.BUY, orderType = OrderType.LIMIT,
-            qty = qty, price = price.toBigDecimal(), reason = "", status = OrderStatus.FILLED, orderDate = date, requestedAt = date.atTime(10, 0), filledQty = qty, filledPrice = price.toBigDecimal(), updatedAt = date.atTime(10, 0),
+            qty = qty, price = price.toBigDecimal(), reason = "", status = OrderStatus.FILLED, orderDate = date, requestedAt = at, filledQty = qty, filledPrice = price.toBigDecimal(), updatedAt = at,
         )
     )
 
@@ -125,6 +125,92 @@ class TradeSafetyTest : TradeTestBase() {
         // 서버가 꺼져 있다가 다음 날 켜졌다
         sellNextDay()
         assertEquals(0, sells().size)
+    }
+
+    /** 자동매매분을 믿을 수 없어 멈춘 뒤 사용자가 제외한 상태. 계좌에는 직접 산 30주가 더 있고, 매도 신호가 기다리고 있다. */
+    private fun releasedWithManualShares(scope: SellScope): Pair<Long, String> {
+        val held = boughtGold() + 30
+        fake.holdings.getValue(GOLD).qty = 1
+        at(10, 10)
+        executor.run(accountId)
+        fake.holdings.getValue(GOLD).qty = held
+        scope(scope)
+        sellNextDay()
+        assertContains(codes(), "POSITION_STOPPED")
+        assertEquals(0, sells().size)
+        val token = login()
+        assertEquals(200, call("POST", "$base/positions/$GOLD/release", token).first)
+        at(10, 1, day = 1)
+        executor.run(accountId)
+        return held to token
+    }
+
+    private fun scope(scope: SellScope) = settings.findById(accountId).orElseThrow().let { it.sellScope = scope; settings.save(it) }
+    private fun soldQty() = sells().map { it.body!!["ord_qty"].asLong() }
+    private fun holding(token: String) = call("GET", base, token).second["holdings"].single { it["stockCode"].asText() == GOLD }
+
+    @Test
+    fun `제외한 종목은 매도 대상이 전체 보유여도 다시 허용할 때까지 팔지 않는다`() {
+        val (held, token) = releasedWithManualShares(SellScope.ALL)
+        assertEquals(emptyList(), soldQty(), "제외할 때 지금 가진 수량은 자동으로 팔지 않는다고 알렸다")
+        assertContains(codes(), "NOTHING_TO_SELL")
+        assertEquals(false, call("GET", "$base/signals", token).second["signals"].single()["actionable"].asBoolean())
+        assertEquals(true, holding(token)["sellExcluded"].asBoolean())
+
+        // 매도 대상을 바꿨다가 되돌려도 다시 허용한 것이 아니다
+        scope(SellScope.AUTO_ONLY)
+        assertEquals(false, holding(token)["sellExcluded"].asBoolean())
+        assertEquals(400, call("POST", "$base/positions/$GOLD/allow-sell", token).first)
+        scope(SellScope.ALL)
+        at(10, 2, day = 1)
+        executor.run(accountId)
+        assertEquals(emptyList(), soldQty())
+
+        // 사용자가 이 종목을 분명히 다시 허용하면 전체 보유를 판다
+        assertEquals(200, call("POST", "$base/positions/$GOLD/allow-sell", token).first)
+        assertEquals(400, call("POST", "$base/positions/$GOLD/allow-sell", token).first)
+        assertEquals(false, holding(token)["sellExcluded"].asBoolean())
+        assertEquals(true, call("GET", "$base/signals", token).second["signals"].single()["actionable"].asBoolean())
+        at(10, 3, day = 1)
+        executor.run(accountId)
+        assertEquals(listOf(held), soldQty())
+    }
+
+    @Test
+    fun `제외한 종목은 매도 대상이 자동매매분이면 팔지 않는다`() {
+        val (_, token) = releasedWithManualShares(SellScope.AUTO_ONLY)
+        assertEquals(emptyList(), soldQty())
+        assertEquals(false, call("GET", "$base/signals", token).second["signals"].single()["actionable"].asBoolean())
+    }
+
+    @Test
+    fun `제외한 뒤 자동매매가 새로 산 수량은 전체 보유에서도 그만큼만 판다`() {
+        releasedWithManualShares(SellScope.ALL)
+        bought(GOLD, 5, 10_000, TRADE_DATE.plusDays(1), at = clock.now)
+        at(10, 2, day = 1)
+        executor.run(accountId)
+        assertEquals(listOf(5L), soldQty())
+    }
+
+    @Test
+    fun `모의 실행으로 바꿔도 제외한 종목의 직접 산 수량은 판 것으로 기록하지 않는다`() {
+        releasedWithManualShares(SellScope.ALL)
+        settings.save(settings.findById(accountId).orElseThrow().also { it.mode = TradeMode.DRY_RUN })
+        at(10, 2, day = 1)
+        executor.run(accountId)
+        assertEquals(emptyList(), orders.findAll().filter { it.side == Side.SELL })
+    }
+
+    @Test
+    fun `다시 허용한 종목도 또 멈춰서 제외하면 팔지 않는다`() {
+        releasedWithManualShares(SellScope.ALL)
+        val token = login()
+        assertEquals(200, call("POST", "$base/positions/$GOLD/allow-sell", token).first)
+        stopRepository.save(TradePositionStop(accountId = accountId, mode = TradeMode.MOCK, stockCode = GOLD, stockName = "골든전자", reason = "테스트", stoppedAt = clock.now))
+        at(10, 2, day = 1)
+        assertEquals(200, call("POST", "$base/positions/$GOLD/release", token).first)
+        executor.run(accountId)
+        assertEquals(emptyList(), soldQty())
     }
 
     @Test

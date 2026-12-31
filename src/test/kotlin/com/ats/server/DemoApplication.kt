@@ -79,6 +79,8 @@ class DemoData {
         fake.manual("900012", "매수", unknown.qty, clock.now.minusMinutes(5))
         broker.sync(id)
         stops.save(TradePositionStop(accountId = id, mode = TradeMode.MOCK, stockCode = "800001", stockName = "가상종목1", reason = "자동매매가 산 수량은 10주인데 키움 잔고는 3주입니다. 모의투자 초기화, 출고, 액면병합 등을 확인하세요.", stoppedAt = clock.now))
+        // 자동매매에서 제외한 종목: 설정에서 팔 대상을 전체 보유로 바꾸면 "직접 산 수량은 팔지 않음"과 다시 허용 버튼이 나온다
+        stops.save(TradePositionStop(accountId = id, mode = TradeMode.MOCK, stockCode = "700001", stockName = "가상 지수 ETF", reason = "키 변경", stoppedAt = clock.now.minusDays(1), releasedAt = clock.now.minusDays(1)))
         thread(isDaemon = true) { while (true) { Thread.sleep(1000); clock.now = clock.now.plusSeconds(1) } }
     }
 }

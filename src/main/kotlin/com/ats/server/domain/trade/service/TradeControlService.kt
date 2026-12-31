@@ -29,6 +29,7 @@ import org.springframework.transaction.TransactionDefinition
 import org.springframework.transaction.support.TransactionTemplate
 import org.springframework.web.server.ResponseStatusException
 import java.time.Clock
+import java.time.LocalDate
 import java.time.LocalDateTime
 
 /** 사용자가 화면에서 하는 조작: 설정, 모드, 정지, 취소. 모든 기능이 본인 계좌인지 먼저 확인한다. */
@@ -37,6 +38,7 @@ class TradeControlService(
     private val accounts: MemberAccountRepository,
     private val settings: TradeSettingRepository,
     private val orders: TradeOrderRepository,
+    private val ledgers: LedgerService,
     private val broker: BrokerSyncService,
     private val brokerOrders: BrokerOrderRepository,
     private val stops: TradePositionStopRepository,
@@ -247,7 +249,14 @@ class TradeControlService(
         val active = stops.findAllByAccountIdAndReleasedAtIsNullOrderByStockName(accountId).filter { it.stockCode == stockCode }
         if (active.isEmpty()) throw BadRequestException("자동매매를 멈춘 종목이 아닙니다.")
         active.forEach { it.releasedAt = now }
-        logs.event(accountId, setting.mode, "POSITION_RELEASED", "${active.first().stockName}을(를) 자동매매에서 제외했습니다. 지금 가진 수량은 자동으로 팔지 않습니다.")
+        logs.event(accountId, setting.mode, "POSITION_RELEASED", "${active.first().stockName}을(를) 자동매매에서 제외했습니다. 매도 대상이 전체 보유여도, 다시 허용하기 전에는 지금 가진 수량을 자동으로 팔지 않습니다.")
+    }
+
+    /** 제외한 종목에서 직접 산 주식도 다시 자동으로 팔게 한다. 매도 대상이 전체 보유일 때만 뜻이 있으므로 그때만 받는다. */
+    fun allowSell(memberId: Long, accountId: Long, stockCode: String) = change(memberId, accountId) { setting ->
+        if (setting.sellScope != SellScope.ALL) throw BadRequestException("매도 대상이 '계좌의 전체 보유'일 때만 허용할 수 있습니다.")
+        if (stockCode !in ledgers.load(accountId, setting.mode, LocalDate.now(clock)).excluded) throw BadRequestException("자동매매에서 제외한 종목이 아닙니다.")
+        ledgers.allowSell(accountId, setting.mode, stockCode)
     }
 
     private fun findOrder(accountId: Long, orderId: Long): TradeOrder = orders.findByIdAndAccountId(orderId, accountId)

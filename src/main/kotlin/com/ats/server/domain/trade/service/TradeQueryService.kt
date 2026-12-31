@@ -162,17 +162,18 @@ class TradeQueryService(
 
     /** 매도 신호가 나오면 자동으로 팔 종목인지. 멈춘 종목은 팔지 않는다. */
     private fun sellable(stockCode: String, ledger: Ledger, setting: TradeSetting, held: Boolean): Boolean =
-        stockCode !in ledger.stops && (stockCode in ledger.positions || (setting.sellScope == SellScope.ALL && held))
+        stockCode !in ledger.stops && (stockCode in ledger.positions || (!OrderGuard.sellsOnlyAuto(setting, ledger, stockCode) && held))
 
     private fun merge(rows: List<BrokerHolding>, ledger: Ledger, setting: TradeSetting, excluded: Map<String, String>, simulated: Boolean): List<HoldingRes> {
         fun skipped(code: String, held: Boolean) = excluded[code]?.takeIf { sellable(code, ledger, setting, held) }
         val real = rows.sortedByDescending { it.evalAmount }.map {
             val auto = ledger.positions[it.stockCode]
-            HoldingRes(it.stockCode, it.stockName, it.qty, it.currentPrice, it.purchaseAmount, it.evalAmount, it.profit, auto?.qty ?: 0, auto?.cost ?: BigDecimal.ZERO, simulated, skipped(it.stockCode, it.availableQty > 0))
+            HoldingRes(it.stockCode, it.stockName, it.qty, it.currentPrice, it.purchaseAmount, it.evalAmount, it.profit, auto?.qty ?: 0, auto?.cost ?: BigDecimal.ZERO, simulated, skipped(it.stockCode, it.availableQty > 0),
+                sellExcluded = setting.sellScope == SellScope.ALL && it.stockCode in ledger.excluded && it.stockCode !in ledger.stops && it.qty > (if (simulated) 0 else auto?.qty ?: 0))
         }
         val codes = rows.map { it.stockCode }.toSet()
         return real + ledger.positions.values.filter { it.stockCode !in codes }
-            .map { HoldingRes(it.stockCode, it.stockName, null, null, null, null, null, it.qty, it.cost, simulated, skipped(it.stockCode, false)) }
+            .map { HoldingRes(it.stockCode, it.stockName, null, null, null, null, null, it.qty, it.cost, simulated, skipped(it.stockCode, false), sellExcluded = false) }
     }
 
     private fun toRes(order: TradeOrder) = OrderRes(

@@ -147,10 +147,15 @@ class TradeController(
     fun link(@Parameter(hidden = true) @CurrentMemberId memberId: Long, @PathVariable accountId: Long, @PathVariable orderId: Long, @RequestBody req: LinkReq) =
         MessageRes(control.link(memberId, accountId, orderId, req.orderNo))
 
-    @Operation(summary = "멈춘 종목을 자동매매에서 제외", description = "지금 가진 수량은 자동으로 팔지 않고, 다음 신호부터 새로 거래합니다.")
+    @Operation(summary = "멈춘 종목을 자동매매에서 제외", description = "매도 대상이 ALL이어도 다시 허용하기 전에는 지금 가진 수량을 자동으로 팔지 않고, 자동매매가 새로 산 수량만 팝니다.")
     @PostMapping("/positions/{stockCode}/release")
     fun releasePosition(@Parameter(hidden = true) @CurrentMemberId memberId: Long, @PathVariable accountId: Long, @PathVariable stockCode: String) =
         control.releasePosition(memberId, accountId, stockCode)
+
+    @Operation(summary = "제외한 종목의 직접 산 주식도 다시 자동 매도 허용", description = "매도 대상이 ALL일 때만 받습니다.")
+    @PostMapping("/positions/{stockCode}/allow-sell")
+    fun allowSell(@Parameter(hidden = true) @CurrentMemberId memberId: Long, @PathVariable accountId: Long, @PathVariable stockCode: String) =
+        control.allowSell(memberId, accountId, stockCode)
 
     @Operation(summary = "확인 필요 주문을 접수되지 않은 것으로 처리", description = "키움 내역을 다시 읽어 비슷한 주문이 있으면 거절합니다.")
     @PostMapping("/orders/{orderId}/not-placed")
