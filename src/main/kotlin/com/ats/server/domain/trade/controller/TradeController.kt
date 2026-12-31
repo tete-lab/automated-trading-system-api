@@ -1,5 +1,7 @@
 package com.ats.server.domain.trade.controller
 
+import com.ats.server.domain.trade.dto.BrokerOrderRes
+import com.ats.server.domain.trade.dto.LinkReq
 import com.ats.server.domain.trade.dto.ChartRes
 import com.ats.server.domain.trade.dto.DashboardRes
 import com.ats.server.domain.trade.dto.HistoryRes
@@ -135,7 +137,22 @@ class TradeController(
     fun cancel(@Parameter(hidden = true) @CurrentMemberId memberId: Long, @PathVariable accountId: Long, @PathVariable orderId: Long) =
         MessageRes(control.cancel(memberId, accountId, orderId))
 
-    @Operation(summary = "확인 필요 주문을 접수되지 않은 것으로 처리", description = "키움에서 직접 확인한 뒤에만 쓰세요.")
+    @Operation(summary = "확인 필요 주문에 연결할 수 있는 키움 주문")
+    @GetMapping("/orders/{orderId}/candidates")
+    fun linkCandidates(@Parameter(hidden = true) @CurrentMemberId memberId: Long, @PathVariable accountId: Long, @PathVariable orderId: Long): List<BrokerOrderRes> =
+        control.linkCandidates(memberId, accountId, orderId).map { query.toRes(it, auto = false) }
+
+    @Operation(summary = "확인 필요 주문을 키움 주문번호에 연결")
+    @PostMapping("/orders/{orderId}/link")
+    fun link(@Parameter(hidden = true) @CurrentMemberId memberId: Long, @PathVariable accountId: Long, @PathVariable orderId: Long, @RequestBody req: LinkReq) =
+        MessageRes(control.link(memberId, accountId, orderId, req.orderNo))
+
+    @Operation(summary = "멈춘 종목을 자동매매에서 제외", description = "지금 가진 수량은 자동으로 팔지 않고, 다음 신호부터 새로 거래합니다.")
+    @PostMapping("/positions/{stockCode}/release")
+    fun releasePosition(@Parameter(hidden = true) @CurrentMemberId memberId: Long, @PathVariable accountId: Long, @PathVariable stockCode: String) =
+        control.releasePosition(memberId, accountId, stockCode)
+
+    @Operation(summary = "확인 필요 주문을 접수되지 않은 것으로 처리", description = "키움 내역을 다시 읽어 비슷한 주문이 있으면 거절합니다.")
     @PostMapping("/orders/{orderId}/not-placed")
     fun confirmNotPlaced(@Parameter(hidden = true) @CurrentMemberId memberId: Long, @PathVariable accountId: Long, @PathVariable orderId: Long) =
         control.confirmNotPlaced(memberId, accountId, orderId)

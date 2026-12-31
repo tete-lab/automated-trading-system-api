@@ -1,5 +1,7 @@
 package com.ats.server.domain.trade.repository
 
+import com.ats.server.domain.trade.entity.Side
+import com.ats.server.domain.trade.entity.TradePositionStop
 import com.ats.server.domain.trade.entity.BrokerBalance
 import com.ats.server.domain.trade.entity.BrokerHolding
 import com.ats.server.domain.trade.entity.BrokerOrder
@@ -23,6 +25,8 @@ interface TradeSettingRepository : JpaRepository<TradeSetting, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT s FROM TradeSetting s WHERE s.accountId = :accountId")
     fun lock(accountId: Long): TradeSetting?
+
+    fun findAllByModeIn(modes: Collection<TradeMode>): List<TradeSetting>
 }
 
 interface TradeSignalRepository : JpaRepository<TradeSignal, Long> {
@@ -42,6 +46,13 @@ interface TradeOrderRepository : JpaRepository<TradeOrder, Long> {
     fun findAllByAccountIdAndStockCodeAndOrderDateBetween(accountId: Long, stockCode: String, from: LocalDate, to: LocalDate): List<TradeOrder>
     fun findFirstByAccountIdOrderByIdDesc(accountId: Long): TradeOrder?
     fun findByIdAndAccountId(id: Long, accountId: Long): TradeOrder?
+    fun countByIdempotencyKeyStartingWithAndStatus(prefix: String, status: OrderStatus): Int
+}
+
+interface TradePositionStopRepository : JpaRepository<TradePositionStop, Long> {
+    fun findAllByAccountIdAndMode(accountId: Long, mode: TradeMode): List<TradePositionStop>
+    fun findAllByAccountIdAndReleasedAtIsNullOrderByStockName(accountId: Long): List<TradePositionStop>
+    fun deleteAllByAccountId(accountId: Long)
 }
 
 interface TradeLogRepository : JpaRepository<TradeLog, Long> {
@@ -58,6 +69,7 @@ interface BrokerHoldingRepository : JpaRepository<BrokerHolding, Long> {
 
 interface BrokerOrderRepository : JpaRepository<BrokerOrder, Long> {
     fun findAllByAccountIdAndOrderDate(accountId: Long, orderDate: LocalDate): List<BrokerOrder>
+    fun findAllByAccountIdAndSideAndFilledQtyGreaterThan(accountId: Long, side: Side, filledQty: Long): List<BrokerOrder>
     fun findAllByAccountIdAndOrderDateBetweenOrderByOrderDateDescOrderTimeDesc(accountId: Long, from: LocalDate, to: LocalDate): List<BrokerOrder>
     fun deleteAllByAccountId(accountId: Long)
 }

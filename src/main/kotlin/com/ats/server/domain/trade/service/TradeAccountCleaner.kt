@@ -1,5 +1,6 @@
 package com.ats.server.domain.trade.service
 
+import com.ats.server.domain.trade.repository.TradePositionStopRepository
 import com.ats.server.domain.trade.entity.OrderStatus
 import com.ats.server.domain.trade.entity.TradeMode
 import com.ats.server.domain.trade.repository.BrokerBalanceRepository
@@ -23,6 +24,8 @@ class TradeAccountCleaner(
     private val balances: BrokerBalanceRepository,
     private val holdings: BrokerHoldingRepository,
     private val brokerOrders: BrokerOrderRepository,
+    private val stops: TradePositionStopRepository,
+    private val ledgers: LedgerService,
     private val logs: TradeLogService,
     private val clock: Clock,
 ) {
@@ -36,12 +39,16 @@ class TradeAccountCleaner(
 
     fun onBrokerAccountChanged(accountId: Long) {
         turnOff(accountId, "계좌의 API 키나 모의투자 여부가 바뀌어 자동매매를 껐습니다.")
+        TradeMode.entries.filter { it.sendsOrders }.forEach {
+            ledgers.stopAll(accountId, it, "계좌의 API 키나 모의투자 여부가 바뀌어, 자동매매가 산 주식이 지금 계좌에 있는지 확인할 수 없습니다.")
+        }
         clearBrokerData(accountId)
     }
 
     fun onAccountDeleted(accountId: Long) {
         clearBrokerData(accountId)
         settings.deleteById(accountId)
+        stops.deleteAllByAccountId(accountId)
         // 주문과 기록은 확인용으로 남긴다.
     }
 

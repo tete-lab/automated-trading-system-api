@@ -1,5 +1,8 @@
 package com.ats.server.domain.trade.service
 
+import com.ats.server.domain.trade.entity.TradeMode
+import com.ats.server.domain.trade.rule.Position
+import java.time.DayOfWeek
 import com.ats.server.domain.account.entity.MemberAccount
 import com.ats.server.domain.account.repository.MemberAccountRepository
 import com.ats.server.domain.token.service.AccountTokenService
@@ -41,6 +44,7 @@ class BrokerSyncService(
     private val brokerOrders: BrokerOrderRepository,
     private val tradeOrders: TradeOrderRepository,
     private val settings: TradeSettingRepository,
+    private val ledgers: LedgerService,
     private val clock: Clock,
     transactionManager: PlatformTransactionManager,
 ) {
@@ -70,23 +74,39 @@ class BrokerSyncService(
     fun session(account: MemberAccount): KiwoomSession =
         KiwoomSession(account.memberAccountId!!, account.isVirtual == "Y", tokens.get(account.memberAccountId!!).token)
 
+    /** 이 앱 키에 실제로 연결된 계좌번호 */
+    fun accountNumber(account: MemberAccount): String = withFreshToken(account.memberAccountId!!) { kiwoom.accountNumber(session(account)) }
+
+    /** 읽기 요청이므로 토큰이 거부되면 새로 받아 한 번만 다시 부른다. */
+    private fun <T> withFreshToken(accountId: Long, read: () -> T): T = try {
+        read()
+    } catch (e: KiwoomReadException) {
+        if (!e.authFailed) throw e
+        tokens.forget(accountId)
+        read()
+    }
+
     private fun fetchAndSave(account: MemberAccount): BrokerState {
         val accountId = account.memberAccountId!!
         val today = LocalDate.now(clock)
         // 지난 날에 끝나지 않은 주문도 그날 내역으로 마무리한다.
         val dates = tradeOrders.findAllByAccountIdAndStatusIn(accountId, OrderStatus.entries.filter { it.open })
-            .filter { it.mode.sendsOrders }.map { it.orderDate }.toSet() + today
+            .filter { it.mode.sendsOrders }.map { it.orderDate }.toMutableSet().apply { add(today) }
 
-        // 읽기 요청이므로 토큰이 거부되면 새로 받아 한 번만 다시 부른다.
-        val (state, rows) = try {
-            fetch(account, dates)
-        } catch (e: KiwoomReadException) {
-            if (!e.authFailed) throw e
-            tokens.forget(accountId)
-            fetch(account, dates)
+        // 자동매매가 산 주식이 있으면, 동기화하지 못한 날에 직접 판 것이 있는지 그 날들의 내역도 본다.
+        val mode = if (account.isVirtual == "Y") TradeMode.MOCK else TradeMode.LIVE
+        val missedFrom = if (ledgers.load(accountId, mode, today).positions.isEmpty()) today
+        else balances.findById(accountId).orElse(null)?.syncedAt?.toLocalDate() ?: LocalDate.MIN
+        val oldest = today.minusDays(MAX_MISSED_DAYS)
+        dates += generateSequence(maxOf(missedFrom, oldest)) { it.plusDays(1) }.takeWhile { it < today }.filter { it.dayOfWeek < DayOfWeek.SATURDAY }
+
+        fun read(lastTry: Boolean): Pair<BrokerState, Boolean> {
+            val (state, rows) = withFreshToken(accountId) { fetch(account, dates) }
+            return state to transaction.execute { save(accountId, mode, state, rows, missedFrom < oldest, lastTry) }!!
         }
-        transaction.executeWithoutResult { save(accountId, state, rows) }
-        return state
+        val (state, matched) = read(lastTry = false)
+        // 주문내역과 잔고를 읽는 사이에 체결되면 어긋나 보일 수 있으므로, 한 번 더 읽어도 다를 때만 멈춘다.
+        return if (matched) state else read(lastTry = true).first
     }
 
     private fun fetch(account: MemberAccount, dates: Set<LocalDate>): Pair<BrokerState, Map<LocalDate, List<KiwoomOrderRow>>> {
@@ -96,7 +116,10 @@ class BrokerSyncService(
         return BrokerState(kiwoom.deposit(session), kiwoom.balance(session)) to rows
     }
 
-    private fun save(accountId: Long, state: BrokerState, rowsByDate: Map<LocalDate, List<KiwoomOrderRow>>) {
+    /** 자동매매 장부가 잔고와 맞으면 true */
+    private fun save(
+        accountId: Long, mode: TradeMode, state: BrokerState, rowsByDate: Map<LocalDate, List<KiwoomOrderRow>>, unseenDays: Boolean, stopMismatch: Boolean,
+    ): Boolean {
         settings.lock(accountId)
         val now = LocalDateTime.now(clock)
         val total = state.balance
@@ -126,6 +149,37 @@ class BrokerSyncService(
             saveBrokerOrders(accountId, date, rows)
             tradeOrders.saveAll(OrderReconciler.reconcile(ours[date].orEmpty(), rows, now))
         }
+        tradeOrders.flush()
+        brokerOrders.flush()
+        val mismatches = mismatches(accountId, mode, total, rowsByDate, unseenDays, now)
+        if (stopMismatch) mismatches.forEach { (position, reason) -> ledgers.stop(accountId, mode, position.stockCode, position.stockName, reason) }
+        return mismatches.isEmpty()
+    }
+
+    /** 자동매매가 샀다고 적힌 수량을 더는 믿을 수 없는 종목과 이유. 이미 멈춘 종목은 뺀다. */
+    private fun mismatches(
+        accountId: Long, mode: TradeMode, balance: KiwoomBalance, rowsByDate: Map<LocalDate, List<KiwoomOrderRow>>, unseenDays: Boolean, now: LocalDateTime,
+    ): List<Pair<Position, String>> {
+        val ledger = ledgers.load(accountId, mode, now.toLocalDate())
+        val positions = ledger.positions.values.filter { it.stockCode !in ledger.stops }
+        if (positions.isEmpty()) return emptyList()
+        val held = balance.holdings.associate { it.stockCode to it.qty }
+        val orders = tradeOrders.findAllByAccountIdAndModeOrderByIdAsc(accountId, mode).groupBy { it.stockCode }
+        return positions.mapNotNull { position ->
+            val qty = held[position.stockCode] ?: 0
+            val ours = orders.getValue(position.stockCode)
+            val vanished = ours.any { order ->
+                order.filledQty > 0 && order.brokerOrderNo != null && rowsByDate[order.orderDate]?.none { it.orderNo == order.brokerOrderNo } == true
+            }
+            // 방금 체결된 주문은 잔고에 늦게 나타날 수 있다. 그동안에도 실제 매도가능수량보다 많이 팔지는 않는다.
+            val settling = ours.any { it.status.open || it.updatedAt > now.minusMinutes(SETTLE_MINUTES) }
+            when {
+                unseenDays -> "${MAX_MISSED_DAYS}일 넘게 키움과 동기화하지 못해, 그 사이 직접 판 것이 있는지 확인할 수 없습니다."
+                vanished -> "자동매매가 낸 주문이 키움 주문내역에서 사라졌습니다. 모의투자를 초기화했거나 다른 계좌일 수 있습니다."
+                qty < position.qty && !settling -> "자동매매가 산 수량은 ${position.qty}주인데 키움 잔고는 ${qty}주입니다. 모의투자 초기화, 출고, 액면병합 등을 확인하세요."
+                else -> null
+            }?.let { position to it }
+        }
     }
 
     private fun saveBrokerOrders(accountId: Long, date: LocalDate, rows: List<KiwoomOrderRow>) {
@@ -143,5 +197,10 @@ class BrokerSyncService(
             row.remainingQty = item.remainingQty
             brokerOrders.save(row)
         }
+    }
+
+    companion object {
+        private const val MAX_MISSED_DAYS = 31L
+        private const val SETTLE_MINUTES = 2L
     }
 }

@@ -1,15 +1,24 @@
 -- 자동매매(2단계). 새 버전을 배포하기 전에 실행한다.
--- 새 테이블과 비어 있어도 되는 칸만 더하므로 이전 버전 서버는 영향을 받지 않는다.
+-- 새 테이블만 만들고 기존 테이블은 바꾸지 않으므로 이전 버전 서버는 영향을 받지 않는다.
+-- 이미 있는 테이블은 건너뛰므로 중간에 끊겼으면 처음부터 다시 실행해도 된다. 서버는 기동할 때 테이블과 칸이 다 있는지 검사한다.
 -- 되돌리기: 002_autotrade_rollback.sql
 
--- 키움 토큰을 회원이 아니라 계좌 기준으로 보관한다. 시스템(수집용) 토큰은 NULL.
--- 토큰은 암호화해 저장하므로 칸을 늘린다.
-ALTER TABLE token
-    ADD COLUMN account_id BIGINT NULL,
-    MODIFY COLUMN token VARCHAR(2000) NOT NULL;
-CREATE INDEX idx_token_account ON token (account_id);
+-- 증권사 토큰(시스템용과 계좌용). 항상 암호화해 저장한다. 시스템 토큰은 account_id가 NULL이다.
+-- 1단계 버전이 쓰는 token 테이블은 바꾸지 않는다. 그래서 1단계로 되돌아가도 토큰을 지울 필요가 없다.
+CREATE TABLE IF NOT EXISTS broker_token (
+    broker_token_id BIGINT        NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    token           VARCHAR(2000) NOT NULL,
+    token_type      VARCHAR(200)  NOT NULL,
+    expired_dt      DATETIME(6)   NULL,
+    api_name        VARCHAR(50)   NULL,
+    member_id       VARCHAR(50)   NULL,
+    account_id      BIGINT        NULL,
+    created_at      DATETIME(6)   NULL,
+    updated_at      DATETIME(6)   NULL,
+    INDEX idx_broker_token_account (account_id)
+) DEFAULT CHARSET = utf8mb4;
 
-CREATE TABLE trade_setting (
+CREATE TABLE IF NOT EXISTS trade_setting (
     account_id         BIGINT         NOT NULL PRIMARY KEY,
     mode               VARCHAR(10)    NOT NULL,
     stopped            BIT(1)         NOT NULL,
@@ -29,11 +38,12 @@ CREATE TABLE trade_setting (
     max_positions      INT            NOT NULL,
     daily_loss_limit   BIGINT         NOT NULL,
     max_quote_age_sec  INT            NOT NULL,
+    virtual_cash       BIGINT         NOT NULL,
     loss_halt_date     DATE           NULL,
     updated_at         DATETIME(6)    NOT NULL
 ) DEFAULT CHARSET = utf8mb4;
 
-CREATE TABLE trade_signal (
+CREATE TABLE IF NOT EXISTS trade_signal (
     trade_signal_id BIGINT         NOT NULL AUTO_INCREMENT PRIMARY KEY,
     account_id      BIGINT         NOT NULL,
     base_date       DATE           NOT NULL,
@@ -56,7 +66,7 @@ CREATE TABLE trade_signal (
 ) DEFAULT CHARSET = utf8mb4;
 
 -- 주문은 보내기 전에 먼저 저장한다. idempotency_key 가 같은 주문은 DB가 막는다.
-CREATE TABLE trade_order (
+CREATE TABLE IF NOT EXISTS trade_order (
     trade_order_id  BIGINT         NOT NULL AUTO_INCREMENT PRIMARY KEY,
     account_id      BIGINT         NOT NULL,
     mode            VARCHAR(10)    NOT NULL,
@@ -81,8 +91,21 @@ CREATE TABLE trade_order (
     INDEX idx_trade_order_account (account_id, mode, order_date)
 ) DEFAULT CHARSET = utf8mb4;
 
+-- 자동매매 장부를 믿을 수 없어 멈춘 종목. 사용자가 확인하면 released_at 이 채워진다.
+CREATE TABLE IF NOT EXISTS trade_position_stop (
+    trade_position_stop_id BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    account_id             BIGINT       NOT NULL,
+    mode                   VARCHAR(10)  NOT NULL,
+    stock_code             VARCHAR(20)  NOT NULL,
+    stock_name             VARCHAR(100) NOT NULL,
+    reason                 VARCHAR(500) NOT NULL,
+    stopped_at             DATETIME(6)  NOT NULL,
+    released_at            DATETIME(6)  NULL,
+    INDEX idx_trade_position_stop_account (account_id, mode)
+) DEFAULT CHARSET = utf8mb4;
+
 -- 주문 시도, 거부 이유, 설정 변경 기록. 같은 날 같은 거부가 반복되면 횟수만 올린다.
-CREATE TABLE trade_log (
+CREATE TABLE IF NOT EXISTS trade_log (
     trade_log_id BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
     account_id   BIGINT       NOT NULL,
     mode         VARCHAR(10)  NOT NULL,
@@ -100,7 +123,7 @@ CREATE TABLE trade_log (
 ) DEFAULT CHARSET = utf8mb4;
 
 -- 키움에서 마지막으로 가져온 잔고
-CREATE TABLE broker_balance (
+CREATE TABLE IF NOT EXISTS broker_balance (
     account_id      BIGINT         NOT NULL PRIMARY KEY,
     deposit         BIGINT         NULL,
     orderable       BIGINT         NULL,
@@ -114,7 +137,7 @@ CREATE TABLE broker_balance (
     error_at        DATETIME(6)    NULL
 ) DEFAULT CHARSET = utf8mb4;
 
-CREATE TABLE broker_holding (
+CREATE TABLE IF NOT EXISTS broker_holding (
     broker_holding_id BIGINT         NOT NULL AUTO_INCREMENT PRIMARY KEY,
     account_id        BIGINT         NOT NULL,
     stock_code        VARCHAR(20)    NOT NULL,
@@ -129,7 +152,7 @@ CREATE TABLE broker_holding (
 ) DEFAULT CHARSET = utf8mb4;
 
 -- 키움에서 가져온 주문과 체결 (직접 낸 주문 포함)
-CREATE TABLE broker_order (
+CREATE TABLE IF NOT EXISTS broker_order (
     broker_order_id BIGINT         NOT NULL AUTO_INCREMENT PRIMARY KEY,
     account_id      BIGINT         NOT NULL,
     order_date      DATE           NOT NULL,
@@ -149,7 +172,7 @@ CREATE TABLE broker_order (
 ) DEFAULT CHARSET = utf8mb4;
 
 -- 개장일. 한투에서 하루 한 번 가져온다. 수능일처럼 시간이 다른 날은 open_time, close_time 을 직접 넣는다.
-CREATE TABLE market_day (
+CREATE TABLE IF NOT EXISTS market_day (
     market_date DATE        NOT NULL PRIMARY KEY,
     is_open     BIT(1)      NOT NULL,
     open_time   TIME        NULL,

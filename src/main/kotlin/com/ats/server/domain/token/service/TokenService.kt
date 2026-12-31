@@ -19,7 +19,7 @@ import org.springframework.transaction.annotation.Transactional
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
-/** 증권사. 이름은 token.api_name 컬럼에 저장되는 값과 같다. */
+/** 증권사. 이름은 broker_token.api_name 컬럼에 저장되는 값과 같다. */
 enum class Broker {
     KIS, KIWOOM;
 

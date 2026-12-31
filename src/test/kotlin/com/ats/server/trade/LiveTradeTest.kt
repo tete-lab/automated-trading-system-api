@@ -33,6 +33,28 @@ class LiveTradeTest : TradeTestBase() {
     }
 
     @Test
+    fun `앱 키의 실제 계좌가 다르거나 확인할 수 없으면 실거래를 켜지 않는다`() {
+        goldenSignal(TradeMode.OFF)
+        val token = login()
+        val request = mapOf("mode" to "LIVE", "confirmAccountNum" to "5000-0001")
+        for (number in listOf("5000000211", "9999999911", "")) {
+            fake.accountNumber = number
+            assertEquals(400, call("POST", "$base/mode", token, request).first, number)
+        }
+        fake.accountNumber = "5000000111"
+        fake.kiwoomReadFails = true
+        assertEquals(400, call("POST", "$base/mode", token, request).first)
+        assertEquals(TradeMode.OFF, settings.findById(accountId).get().mode)
+        fake.kiwoomReadFails = false
+        assertEquals(200, call("POST", "$base/mode", token, request).first)
+
+        assertEquals(200, call("POST", "$base/stop", token).first)
+        fake.accountNumber = "9999999911"
+        assertEquals(400, call("POST", "$base/resume", token, mapOf("confirmAccountNum" to "5000-0001")).first)
+        assertTrue(settings.findById(accountId).get().stopped)
+    }
+
+    @Test
     fun `정지하면 확인이 풀려 다시 확인해야 한다`() {
         goldenSignal(TradeMode.LIVE)
         val token = login()

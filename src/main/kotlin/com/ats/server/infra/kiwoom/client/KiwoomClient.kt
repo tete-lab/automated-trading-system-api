@@ -1,5 +1,6 @@
 package com.ats.server.infra.kiwoom.client
 
+import org.springframework.beans.factory.annotation.Qualifier
 import com.ats.server.domain.apilog.entity.ApiLog
 import com.ats.server.domain.apilog.repository.ApiLogRepository
 import com.ats.server.infra.kiwoom.dto.KiwoomApiResult
@@ -21,7 +22,7 @@ class KiwoomClient(
     @Value("\${api.kiwoom.base-url}") private val baseUrl: String,
     @Value("\${api.kiwoom.mock-base-url}") private val mockUrl: String,
     @Value("\${api.main-api.is-mock:false}") private val isMock: Boolean,
-    private val restTemplate: RestTemplate
+    @Qualifier("brokerRestTemplate") private val restTemplate: RestTemplate
 ) {
 
     // 로거 설정

@@ -29,6 +29,7 @@ enum class OrderStatus {
     CANCELED,  // 취소됨. 일부 체결 수량이 있을 수 있다
     EXPIRED,   // 장이 끝나 남은 수량이 사라짐
     REJECTED,  // 증권사가 거부
+    THROTTLED, // 증권사가 요청이 많다며 받지 않은 것이 확실함. 매도는 다음 실행에서 다시 시도한다
     NOT_SENT,  // 보내지 않았거나 연결되지 않은 것이 확실함
     UNKNOWN;   // 접수 여부를 모름. 다시 보내지 않고 조회로 맞춘다
 

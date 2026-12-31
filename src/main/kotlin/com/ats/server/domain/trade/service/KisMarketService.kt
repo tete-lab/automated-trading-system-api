@@ -56,7 +56,10 @@ class KisMarketService(
     /** 수정주가 일봉 최대 100일. DB에 저장하지 않는다. */
     fun adjustedBars(stockCode: String, until: LocalDate): List<Bar>? = attempt("일봉 $stockCode") {
         val body = callRaw { token, keys ->
-            kis.fetchPeriodPrice(token, keys.appKey, keys.secretKey, stockCode, until.minusDays(CALENDAR_DAYS_FOR_100_BARS).format(DATE), until.format(DATE))
+            kis.fetchPeriodPrice(
+                token, keys.appKey, keys.secretKey, stockCode, until.minusDays(CALENDAR_DAYS_FOR_100_BARS).format(DATE), until.format(DATE),
+                orgAdjPrice = KisClient.ADJUSTED_PRICE,
+            )
         }.body
         // 날짜가 비어 있는 줄은 읽지 않는다.
         val node = json.readTree(body)

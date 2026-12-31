@@ -47,6 +47,8 @@ data class TradeSettingDto(
     val dailyLossLimit: Long,
     @field:Min(5, message = "시세 허용 시간은 5~300초입니다.") @field:Max(300, message = "시세 허용 시간은 5~300초입니다.")
     val maxQuoteAgeSec: Int,
+    @field:Min(0, message = "가상 현금은 0원 이상이어야 합니다.") @field:Max(MAX_AMOUNT, message = "가상 현금이 너무 큽니다.")
+    val virtualCash: Long,
 ) {
     companion object {
         const val MAX_AMOUNT = 10_000_000_000L
@@ -55,6 +57,7 @@ data class TradeSettingDto(
 
 /** 실거래를 켜거나 다시 시작할 때는 계좌번호를 직접 입력해야 한다. */
 data class ModeChangeReq(val mode: TradeMode, val confirmAccountNum: String? = null)
+data class LinkReq(val orderNo: String)
 data class ResumeReq(val confirmAccountNum: String? = null)
 
 data class DashboardRes(
@@ -76,7 +79,13 @@ data class DashboardRes(
     val today: TodayRes,
     val signalBaseDate: LocalDate?,
     val openOrders: List<OrderRes>,
+    /** 장부를 믿을 수 없어 자동매매를 멈춘 종목 */
+    val stoppedPositions: List<StoppedPositionRes>,
+    /** 모의 실행에서 남은 가상 현금. 다른 모드면 null */
+    val virtualCashLeft: BigDecimal?,
 )
+
+data class StoppedPositionRes(val stockCode: String, val stockName: String, val mode: TradeMode, val reason: String, val stoppedAt: LocalDateTime)
 
 data class BalanceRes(
     val deposit: Long?, val orderable: Long?, val purchaseAmount: Long?, val evalAmount: Long?,
@@ -85,10 +94,12 @@ data class BalanceRes(
 
 data class HoldingRes(
     val stockCode: String, val stockName: String,
-    /** 키움 계좌의 보유 수량. 모의 실행으로만 산 종목이면 null */
+    /** 키움 계좌의 보유 수량. 잔고에 없는 종목이면 null */
     val qty: Long?, val currentPrice: BigDecimal?, val purchaseAmount: Long?, val evalAmount: Long?, val profit: Long?,
     /** 현재 모드에서 자동매매가 산 수량과 매입금액 */
     val autoQty: Long, val autoCost: BigDecimal,
+    /** 자동매매분이 모의 실행 기록인지 */
+    val simulated: Boolean,
 )
 
 data class TodayRes(val buyAmount: BigDecimal, val orderCount: Int, val realizedProfit: BigDecimal, val positionCount: Int, val lossHalted: Boolean)

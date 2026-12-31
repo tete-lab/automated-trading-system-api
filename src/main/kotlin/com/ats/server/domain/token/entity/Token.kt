@@ -6,14 +6,17 @@ import org.hibernate.annotations.CreationTimestamp
 import org.hibernate.annotations.UpdateTimestamp
 import java.time.LocalDateTime
 
+/**
+ * 증권사 토큰. 항상 암호화해 저장한다.
+ * 1단계 버전은 암호화된 토큰을 읽지 못하므로 1단계가 쓰는 token 테이블은 건드리지 않고 새 테이블에 저장한다.
+ */
 @Entity
-@Table(name = "token")
+@Table(name = "broker_token", indexes = [Index(name = "idx_broker_token_account", columnList = "account_id")])
 class Token(
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
-    @Column(name = "token_id")
+    @Column(name = "broker_token_id")
     val id: Long? = null,
 
-    // DB에는 암호화해 저장한다. 예전 평문도 그대로 읽힌다.
     @Convert(converter = EncryptedStringConverter::class)
     @Column(name = "token", length = 2000, nullable = false)
     var token: String,

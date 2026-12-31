@@ -126,7 +126,7 @@ object SignalRule {
             -1 -> "데드크로스"
             else -> "크로스 없음"
         } + " (${names.first} ${money(short)}, ${names.second} ${money(long)})"
-        val rsiText = "RSI(${config.rsiPeriod}) ${money(rsi)}, 전날 ${money(previousRsi)}" + when {
+        val rsiText = "RSI(${config.rsiPeriod}일 단순평균) ${money(rsi)}, 전날 ${money(previousRsi)}" + when {
             rsi <= config.buyRsi -> " · 과매도 (${config.buyRsi} 이하)"
             rsi >= config.sellRsi -> " · 과매수 (${config.sellRsi} 이상)"
             else -> ""

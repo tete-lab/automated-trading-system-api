@@ -22,6 +22,10 @@ services:
       # 자동매매. 둘 다 기본은 꺼짐이다.
       ATS_AUTOTRADE_ENABLED: ${ATS_AUTOTRADE_ENABLED:-false}
       ATS_AUTOTRADE_LIVE_ENABLED: ${ATS_LIVE_TRADING_ENABLED:-false}
+      # 하루 손익 계산에 쓰는 비율 (.env.example 참고)
+      ATS_AUTOTRADE_FEE_RATE: ${ATS_AUTOTRADE_FEE_RATE:-0.00015}
+      ATS_AUTOTRADE_MOCK_FEE_RATE: ${ATS_AUTOTRADE_MOCK_FEE_RATE:-0.0035}
+      ATS_AUTOTRADE_SELL_TAX_RATE: ${ATS_AUTOTRADE_SELL_TAX_RATE:-0.0020}
     # [핵심] 서버의 파일을 컨테이너 내부로 연결 (Volume)
     volumes:
       # 호스트의 파일 경로 : 컨테이너 내부 경로

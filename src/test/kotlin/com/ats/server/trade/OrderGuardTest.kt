@@ -1,6 +1,7 @@
 package com.ats.server.trade
 
 import com.ats.server.domain.trade.entity.*
+import com.ats.server.domain.trade.rule.TradeCosts
 import com.ats.server.domain.trade.rule.AccountState
 import com.ats.server.domain.trade.rule.GuardResult
 import com.ats.server.domain.trade.rule.Ledger
@@ -56,7 +57,7 @@ class OrderGuardTest {
         val confirmed = setting { mode = TradeMode.LIVE; liveConfirmedAt = now }
         assertEquals("MODE_OFF", code(context(setting = setting { mode = TradeMode.OFF })))
         assertEquals("STOPPED", code(context(setting = setting { stopped = true })))
-        assertEquals("OK:10", code(context(setting = setting { mode = TradeMode.DRY_RUN }, orderable = null, account = AccountState(true, false, false))))
+        assertEquals("OK:10", code(context(setting = setting { mode = TradeMode.DRY_RUN }, account = AccountState(true, false, false))))
         assertEquals("ACCOUNT_MISMATCH", code(context(account = real)))
         assertEquals("NO_KEYS", code(context(account = AccountState(true, true, false))))
         assertEquals("ACCOUNT_INACTIVE", code(context(account = AccountState(false, true, true))))
@@ -169,6 +170,18 @@ class OrderGuardTest {
         assertEquals(15, position.qty)
         assertEquals("22500.00", position.cost.toPlainString()) // 평균 1,500원
         assertEquals("1500", ledger.realizedToday.toPlainString())
-        assertEquals(10, position.boughtTodayQty)
+        // 어제 산 10주는 전일 종가 1,900원, 오늘 산 10주는 2,000원과 비교한다. 1,800원에 5주를 팔고 지금 1,700원이다.
+        assertEquals("-4500", ledger.dayProfit(mapOf("A" to quote(1_700).copy(basePrice = BigDecimal(1_900))))!!.toPlainString())
+        assertEquals(null, ledger.dayProfit(emptyMap()), "시세가 없으면 계산하지 않는다")
+    }
+
+    @Test
+    fun `오늘 손익은 수수료와 세금을 뺀다`() {
+        val costs = TradeCosts(BigDecimal("0.001"), BigDecimal("0.002"))
+        // 오늘 10주를 1,000원에 사고 1,000원에 팔았다: 매수 수수료 10원, 매도 비용 30원
+        val ledger = Ledger(listOf(order("A", Side.BUY, 10, 1_000), order("A", Side.SELL, 10, 1_000)), today, costs)
+        assertEquals("-40", ledger.dayProfit(emptyMap())!!.toPlainString())
+        assertEquals("-40", ledger.realizedToday.toPlainString())
+        assertEquals("-40", ledger.cashFlow.toPlainString())
     }
 }

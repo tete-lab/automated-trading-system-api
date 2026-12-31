@@ -13,7 +13,6 @@ import com.ats.server.domain.token.entity.Token
 import com.ats.server.domain.token.repository.TokenRepository
 import com.ats.server.domain.token.service.AccountTokenService
 import com.ats.server.domain.token.service.TokenService
-import com.ats.server.global.migration.TokenMigration
 import com.ats.server.infra.kis.client.KisClient
 import com.ats.server.infra.kis.dto.KisApiResult
 import com.ats.server.infra.kiwoom.client.KiwoomClient
@@ -42,7 +41,6 @@ class TokenServiceTest @Autowired constructor(
     private val accounts: MemberAccountRepository,
     private val accountService: AccountService,
     private val accountTokens: AccountTokenService,
-    private val migration: TokenMigration,
     private val jdbc: JdbcTemplate,
 ) {
     @MockitoBean lateinit var kis: KisClient
@@ -178,26 +176,15 @@ class TokenServiceTest @Autowired constructor(
         assertEquals("token-of-KIWOOM-key", accountTokens.get(account.memberAccountId!!).token)
     }
 
-    private fun rawTokens() = jdbc.queryForList("select token from token order by token_id", String::class.java)
+    private fun rawTokens() = jdbc.queryForList("select token from broker_token order by broker_token_id", String::class.java)
 
     @Test
-    fun `토큰은 암호화해 저장하고, 평문은 옮길 수 있고, 되돌릴 수 있다`() {
+    fun `토큰은 암호화해 저장한다`() {
         save("kis", "KIS")
-        assertTrue(rawTokens().single()!!.startsWith("enc:v1:"))
-
-        jdbc.update("update token set token = 'plain-kis'")
-        assertEquals("plain-kis", tokenService.getValidToken(TokenFindReq(null, "KIS")).token)
-        migration.migrate("encrypt")
-        assertTrue(rawTokens().single()!!.startsWith("enc:v1:"))
-        val once = rawTokens()
-        migration.migrate("encrypt")
-        assertEquals(once, rawTokens())
-        assertEquals("plain-kis", tokenService.getValidToken(TokenFindReq(null, "KIS")).token)
-
-        // 이전 버전은 계좌를 구분하지 못하므로 계좌 토큰은 지우고 시스템 토큰만 평문으로 돌린다
         accountTokens.get(account("KIWOOM-key").memberAccountId!!)
-        migration.migrate("decrypt")
-        assertEquals(listOf("plain-kis"), rawTokens())
+        assertEquals(2, rawTokens().size)
+        assertTrue(rawTokens().all { it!!.startsWith("enc:v1:") })
+        assertEquals("kis", tokenService.getValidToken(TokenFindReq(null, "KIS")).token)
     }
 
     @Test

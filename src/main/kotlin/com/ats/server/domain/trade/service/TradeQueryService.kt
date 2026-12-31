@@ -1,5 +1,7 @@
 package com.ats.server.domain.trade.service
 
+import com.ats.server.domain.trade.entity.BrokerOrder
+import com.ats.server.domain.trade.repository.TradePositionStopRepository
 import com.ats.server.domain.account.entity.MemberAccount
 import com.ats.server.domain.stock.repository.StockDailyRepository
 import com.ats.server.domain.stock.service.TechnicalIndicators
@@ -37,6 +39,8 @@ class TradeQueryService(
     private val orders: TradeOrderRepository,
     private val signals: TradeSignalRepository,
     private val logs: TradeLogRepository,
+    private val ledgers: LedgerService,
+    private val stops: TradePositionStopRepository,
     private val daily: StockDailyRepository,
     private val market: KisMarketService,
     private val clock: Clock,
@@ -48,7 +52,8 @@ class TradeQueryService(
         val accountId = account.memberAccountId!!
         val setting = control.settingOf(accountId)
         val today = LocalDate.now(clock)
-        val ledger = ledger(accountId, setting, today)
+        val mode = shownMode(accountId, setting)
+        val ledger = ledgers.load(accountId, mode, today)
         val balance = balances.findById(accountId).orElse(null)
         return DashboardRes(
             mode = setting.mode,
@@ -65,17 +70,19 @@ class TradeQueryService(
             },
             syncError = balance?.errorMessage,
             syncErrorAt = balance?.errorAt,
-            holdings = merge(holdings.findAllByAccountId(accountId), ledger),
+            holdings = merge(holdings.findAllByAccountId(accountId), ledger, simulated = mode == TradeMode.DRY_RUN),
             today = TodayRes(ledger.boughtToday, ledger.ordersToday, ledger.realizedToday, ledger.activeStocks.size, setting.lossHaltDate == today),
             signalBaseDate = signals.findLatestBaseDate(accountId),
             openOrders = orders.findAllByAccountIdAndStatusIn(accountId, OrderStatus.entries.filter { it.open }).map(::toRes),
+            stoppedPositions = stops.findAllByAccountIdAndReleasedAtIsNullOrderByStockName(accountId).map { StoppedPositionRes(it.stockCode, it.stockName, it.mode, it.reason, it.stoppedAt) },
+            virtualCashLeft = if (mode == TradeMode.DRY_RUN) setting.virtualCash.toBigDecimal() + ledger.cashFlow else null,
         )
     }
 
     fun signals(accountId: Long): SignalsRes {
         val baseDate = signals.findLatestBaseDate(accountId) ?: return SignalsRes(null, null, emptyList())
         val setting = control.settingOf(accountId)
-        val positions = ledger(accountId, setting, LocalDate.now(clock)).positions
+        val ledger = ledgers.load(accountId, shownMode(accountId, setting), LocalDate.now(clock))
         val held = holdings.findAllByAccountId(accountId).filter { it.availableQty > 0 }.map { it.stockCode }.toSet()
         val rows = signals.findAllByAccountIdAndBaseDate(accountId, baseDate)
             .sortedWith(compareBy({ it.decision }, { it.rankNo ?: Int.MAX_VALUE }, { it.stockCode }))
@@ -84,8 +91,8 @@ class TradeQueryService(
                     it.id!!, it.baseDate, it.stockCode, it.stockName, it.fromAccount, it.rankNo, it.tradeValue, it.decision, it.reason,
                     it.closePrice, it.shortValue, it.longValue, it.rsi, it.status, it.statusReason,
                     actionable = when (it.decision) {
-                        Decision.BUY -> true
-                        Decision.SELL -> it.stockCode in positions || (setting.sellScope == SellScope.ALL && it.stockCode in held)
+                        Decision.BUY -> it.stockCode !in ledger.stops
+                        Decision.SELL -> it.stockCode !in ledger.stops && (it.stockCode in ledger.positions || (setting.sellScope == SellScope.ALL && it.stockCode in held))
                         else -> false
                     },
                 )
@@ -98,14 +105,15 @@ class TradeQueryService(
         val autoNumbers = auto.filter { it.brokerOrderNo != null }.map { it.orderDate to it.brokerOrderNo }.toSet()
         return HistoryRes(
             autoOrders = auto.map(::toRes),
-            brokerOrders = brokerOrders.findAllByAccountIdAndOrderDateBetweenOrderByOrderDateDescOrderTimeDesc(accountId, from, to).map {
-                BrokerOrderRes(
-                    it.orderDate, it.orderTime, it.orderNo, it.stockCode, it.stockName, it.side, it.kind, it.qty, it.price,
-                    it.filledQty, it.filledPrice, it.remainingQty, auto = (it.orderDate to it.orderNo) in autoNumbers,
-                )
-            },
+            brokerOrders = brokerOrders.findAllByAccountIdAndOrderDateBetweenOrderByOrderDateDescOrderTimeDesc(accountId, from, to)
+                .map { toRes(it, auto = (it.orderDate to it.orderNo) in autoNumbers) },
         )
     }
+
+    fun toRes(it: BrokerOrder, auto: Boolean) = BrokerOrderRes(
+        it.orderDate, it.orderTime, it.orderNo, it.stockCode, it.stockName, it.side, it.kind, it.qty, it.price,
+        it.filledQty, it.filledPrice, it.remainingQty, auto,
+    )
 
     fun logs(accountId: Long): List<LogRes> = logs.findAllByAccountIdOrderByLastAtDescIdDesc(accountId, PageRequest.of(0, 100))
         .map { LogRes(it.id!!, it.lastAt, it.firstAt, it.mode, it.stockCode, it.side, it.code, it.message, it.repeatCount) }
@@ -144,19 +152,17 @@ class TradeQueryService(
         if (values.size < period) emptyList() else (period..values.size).map { values.subList(it - period, it).average() }
 
     /** 꺼져 있을 때는 마지막으로 주문한 모드의 자동매매 보유분을 보여준다. */
-    private fun ledger(accountId: Long, setting: TradeSetting, today: LocalDate): Ledger {
-        val mode = if (setting.mode != TradeMode.OFF) setting.mode else orders.findFirstByAccountIdOrderByIdDesc(accountId)?.mode ?: TradeMode.OFF
-        return Ledger(orders.findAllByAccountIdAndModeOrderByIdAsc(accountId, mode), today)
-    }
+    private fun shownMode(accountId: Long, setting: TradeSetting): TradeMode =
+        if (setting.mode != TradeMode.OFF) setting.mode else orders.findFirstByAccountIdOrderByIdDesc(accountId)?.mode ?: TradeMode.OFF
 
-    private fun merge(rows: List<BrokerHolding>, ledger: Ledger): List<HoldingRes> {
+    private fun merge(rows: List<BrokerHolding>, ledger: Ledger, simulated: Boolean): List<HoldingRes> {
         val real = rows.sortedByDescending { it.evalAmount }.map {
             val auto = ledger.positions[it.stockCode]
-            HoldingRes(it.stockCode, it.stockName, it.qty, it.currentPrice, it.purchaseAmount, it.evalAmount, it.profit, auto?.qty ?: 0, auto?.cost ?: BigDecimal.ZERO)
+            HoldingRes(it.stockCode, it.stockName, it.qty, it.currentPrice, it.purchaseAmount, it.evalAmount, it.profit, auto?.qty ?: 0, auto?.cost ?: BigDecimal.ZERO, simulated)
         }
         val codes = rows.map { it.stockCode }.toSet()
         return real + ledger.positions.values.filter { it.stockCode !in codes }
-            .map { HoldingRes(it.stockCode, it.stockName, null, null, null, null, null, it.qty, it.cost) }
+            .map { HoldingRes(it.stockCode, it.stockName, null, null, null, null, null, it.qty, it.cost, simulated) }
     }
 
     private fun toRes(order: TradeOrder) = OrderRes(
@@ -166,6 +172,6 @@ class TradeQueryService(
 
     private fun TradeSetting.toDto(account: MemberAccount) = TradeSettingDto(
         sellScope, crossBasis, shortPeriod, longPeriod, rsiPeriod, account.buyRsi, account.sellRsi, buyCombine, sellCombine, sellOrderType,
-        perOrderAmount, dailyBuyAmount, dailyOrderCount, perStockAmount, maxPositions, dailyLossLimit, maxQuoteAgeSec,
+        perOrderAmount, dailyBuyAmount, dailyOrderCount, perStockAmount, maxPositions, dailyLossLimit, maxQuoteAgeSec, virtualCash,
     )
 }

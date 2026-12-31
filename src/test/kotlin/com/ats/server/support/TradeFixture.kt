@@ -32,10 +32,9 @@ class TradeFixture(
     private val jdbc: JdbcTemplate,
 ) {
     fun clean() {
-        listOf(
-            "trade_log", "trade_order", "trade_signal", "trade_setting", "broker_order", "broker_holding", "broker_balance", "market_day",
-            "token", "member_account", "member", "stock_daily", "stock_master", "sys_config",
-        ).forEach { jdbc.update("delete from $it") }
+        jdbc.queryForList("select table_name from information_schema.tables where table_schema = 'PUBLIC' or table_schema = database()", String::class.java)
+            .sortedBy { it.lowercase() == "member" } // member_account가 member를 참조한다
+            .forEach { jdbc.update("delete from $it") }
     }
 
     fun systemKeys() {
@@ -59,6 +58,8 @@ class TradeFixture(
                 volume = volume, volumePrice = BigDecimal(close * volume),
             )
         })
+        fake.adjustedBars[code] = days.zip(closes)
+        fake.rawBars[code] = days.zip(closes)
         fake.names[code] = name
         fake.prices[code] = closes.last()
         fake.basePrices[code] = closes.last()
@@ -106,6 +107,7 @@ class TradeTestConfig {
         fun properties() = mapOf(
             "api.kiwoom.base-url" to "${fake.url}/kiwoom", "api.kiwoom.mock-base-url" to "${fake.url}/kiwoom-mock",
             "api.kis.base-url" to "${fake.url}/kis", "api.kis.mock-base-url" to "${fake.url}/kis-mock",
+            "ats.http.broker-timeout-ms" to "1500",
             "ats.autotrade.enabled" to "true", "ats.autotrade.kiwoom-interval-ms" to "0", "ats.autotrade.kiwoom-timeout-ms" to "700",
         )
     }

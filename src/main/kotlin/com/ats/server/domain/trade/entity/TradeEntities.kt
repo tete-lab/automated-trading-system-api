@@ -62,6 +62,9 @@ class TradeSetting(
     var dailyLossLimit: Long = 100_000,
     @Column(name = "max_quote_age_sec", nullable = false)
     var maxQuoteAgeSec: Int = 60,
+    /** 모의 실행을 시작할 때 있다고 보는 돈 */
+    @Column(name = "virtual_cash", nullable = false)
+    var virtualCash: Long = 10_000_000,
 
     /** 이 날짜에는 손실 한도에 걸려 새로 사지 않는다. */
     @Column(name = "loss_halt_date")
@@ -160,6 +163,31 @@ class TradeOrder(
     var filledPrice: BigDecimal = BigDecimal.ZERO,
     @Column(name = "updated_at", nullable = false)
     var updatedAt: LocalDateTime,
+)
+
+/**
+ * 자동매매 장부를 믿을 수 없어 멈춘 종목. 사용자가 확인해 자동매매에서 제외하면 releasedAt이 채워지고,
+ * 그 전에 산 것은 더 이상 자동매매분이 아니다. 저절로 풀리지는 않는다.
+ */
+@Entity
+@Table(name = "trade_position_stop", indexes = [Index(name = "idx_trade_position_stop_account", columnList = "account_id, mode")])
+class TradePositionStop(
+    @Id @GeneratedValue(strategy = GenerationType.IDENTITY) @Column(name = "trade_position_stop_id")
+    val id: Long? = null,
+    @Column(name = "account_id", nullable = false)
+    val accountId: Long,
+    @Enumerated(EnumType.STRING) @JdbcTypeCode(SqlTypes.VARCHAR) @Column(name = "mode", nullable = false, length = 10)
+    val mode: TradeMode,
+    @Column(name = "stock_code", nullable = false, length = 20)
+    val stockCode: String,
+    @Column(name = "stock_name", nullable = false, length = 100)
+    val stockName: String,
+    @Column(name = "reason", nullable = false, length = 500)
+    val reason: String,
+    @Column(name = "stopped_at", nullable = false)
+    val stoppedAt: LocalDateTime,
+    @Column(name = "released_at")
+    var releasedAt: LocalDateTime? = null,
 )
 
 @Entity

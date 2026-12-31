@@ -1,0 +1,380 @@
+package com.ats.server.trade
+
+import com.ats.server.AutomatedTradingSystemApiApplication
+import com.ats.server.domain.account.repository.MemberAccountRepository
+import com.ats.server.domain.stock.service.TechnicalIndicators
+import com.ats.server.domain.trade.entity.*
+import com.ats.server.support.FakeBrokers.OrderBehavior
+import com.ats.server.support.TradeFixture
+import com.ats.server.support.TradeFixture.Companion.BASE_DATE
+import com.ats.server.support.TradeFixture.Companion.TRADE_DATE
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.boot.SpringApplication
+import org.springframework.jdbc.core.JdbcTemplate
+import java.math.BigDecimal
+import java.time.LocalDate
+import java.time.LocalDateTime
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/** 독립 검토에서 나온 위험한 상황이 다시 생기지 않는지 확인한다. */
+class TradeSafetyTest : TradeTestBase() {
+    @Autowired lateinit var jdbc: JdbcTemplate
+    @Autowired lateinit var accountRepository: MemberAccountRepository
+    private val base get() = "/api/v1/trade/accounts/$accountId"
+    private fun gold() = signals.findAll().single { it.stockCode == GOLD }
+
+    private fun signal(code: String, decision: Decision, date: LocalDate): TradeSignal = signals.save(
+        TradeSignal(
+            accountId = accountId, baseDate = date, stockCode = code, stockName = code, fromAccount = true, rankNo = null, tradeValue = null, decision = decision, reason = "테스트 신호",
+            closePrice = null, shortValue = null, longValue = null, rsi = null, status = SignalStatus.WAITING, createdAt = clock.now, updatedAt = clock.now,
+        )
+    )
+
+    private fun bought(code: String, qty: Long, price: Long, date: LocalDate, mode: TradeMode = TradeMode.MOCK): TradeOrder = orders.save(
+        TradeOrder(
+            accountId = accountId, mode = mode, signalId = 0, idempotencyKey = "old-$code", stockCode = code, stockName = code, side = Side.BUY, orderType = OrderType.LIMIT,
+            qty = qty, price = price.toBigDecimal(), reason = "", status = OrderStatus.FILLED, orderDate = date, requestedAt = date.atTime(10, 0), filledQty = qty, filledPrice = price.toBigDecimal(), updatedAt = date.atTime(10, 0),
+        )
+    )
+
+    /** 골든크로스로 산 것이 체결된 상태 */
+    private fun boughtGold(): Long {
+        goldenSignal()
+        executor.run(accountId)
+        at(10, 5)
+        executor.run(accountId)
+        assertEquals(OrderStatus.FILLED, order().status)
+        return order().qty
+    }
+
+    private fun sellNextDay() {
+        signals.deleteAll()
+        signal(GOLD, Decision.SELL, TRADE_DATE)
+        at(10, 0, day = 1)
+        executor.run(accountId)
+    }
+    private fun sells() = fake.orderCalls().filter { it.api == "kt10001" }
+
+    // ---------- 신호 ----------
+
+    @Test
+    fun `P1-1 신호는 원주가가 아니라 수정주가로 계산한다`() {
+        // DB에는 권리락으로 20% 떨어진 원주가가 있고, 수정주가로는 아무 변화가 없다
+        val days = TradeFixture.tradingDays(60)
+        val raw = List(59) { 10_000L } + 8_000L
+        fixture.stock(GOLD, "권리락전자", raw, 1_000_000)
+        fake.adjustedBars[GOLD] = days.zip(List(60) { 8_000L })
+        mode(TradeMode.MOCK)
+        signalService.analyze(accountId)
+        assertEquals(Decision.NONE, gold().decision, gold().reason)
+        assertEquals(8_000, gold().longValue!!.toInt())
+    }
+
+    @Test
+    fun `P1-2 거래정지가 있던 종목은 판단하지 않는다`() {
+        val days = TradeFixture.tradingDays(60)
+        fixture.stock(GOLD, "거래재개", List(59) { 10_000L } + 7_500L, 1_000_000)
+        jdbc.update("update stock_daily set volume = 0 where stock_code = ? and base_date < ?", GOLD, BASE_DATE)
+        fake.zeroVolumeDays[GOLD] = days.dropLast(1).toSet()
+        mode(TradeMode.MOCK)
+        signalService.analyze(accountId)
+        assertEquals(Decision.EXCLUDED, gold().decision, gold().reason)
+    }
+
+    @Test
+    fun `P1-2 가격 변화가 없으면 RSI는 50이다`() {
+        assertEquals(50.0, TechnicalIndicators.rsi(List(20) { 10_000.0 }, 14))
+        assertEquals(100.0, TechnicalIndicators.rsi(List(20) { 10_000.0 + it }, 14))
+        assertEquals(0.0, TechnicalIndicators.rsi(List(20) { 10_000.0 - it }, 14))
+    }
+
+    // ---------- 직접 매도와 잔고 불일치 ----------
+
+    @Test
+    fun `P1-3 직접 판 뒤 다시 산 주식은 자동으로 팔지 않는다`() {
+        val qty = boughtGold()
+        at(11, 0)
+        fake.manual(GOLD, "매도", qty)
+        executor.run(accountId)
+        at(13, 0)
+        fake.manual(GOLD, "매수", qty * 2)
+        executor.run(accountId)
+        sellNextDay()
+        assertEquals(0, sells().size, "사용자가 산 주식이다")
+    }
+
+    @Test
+    fun `P1-3 동기화하지 못한 날에 직접 판 것도 반영한다`() {
+        val qty = boughtGold()
+        at(11, 0)
+        fake.manual(GOLD, "매도", qty)
+        fake.manual(GOLD, "매수", qty * 2)
+        // 서버가 꺼져 있다가 다음 날 켜졌다
+        sellNextDay()
+        assertEquals(0, sells().size)
+    }
+
+    @Test
+    fun `P1-3 잔고가 자동매매분보다 적으면 멈추고, 제외할 때까지 풀리지 않는다`() {
+        val qty = boughtGold()
+        // 주문내역은 그대로인데 잔고만 줄었다 (출고, 액면병합 등)
+        fake.holdings.getValue(GOLD).qty = 1
+        at(10, 10)
+        executor.run(accountId)
+        fake.holdings.getValue(GOLD).qty = qty * 3
+        sellNextDay()
+        assertEquals(0, sells().size, "그 뒤에 늘어난 수량은 누구 것인지 알 수 없다")
+
+        val token = login()
+        val stopped = call("GET", base, token).second["stoppedPositions"].single()
+        assertEquals(GOLD, stopped["stockCode"].asText())
+        assertContains(stopped["reason"].asText(), "1주")
+        assertEquals(200, call("POST", "$base/positions/$GOLD/release", token).first)
+        assertEquals(0, call("GET", base, token).second["stoppedPositions"].size())
+        assertEquals(400, call("POST", "$base/positions/$GOLD/release", token).first)
+        at(10, 1, day = 1)
+        executor.run(accountId)
+        assertEquals(0, sells().size, "제외한 수량은 팔지 않는다")
+        assertContains(codes(), "NOTHING_TO_SELL")
+    }
+
+    @Test
+    fun `P1-3 모의투자를 초기화하면 자동 매도를 멈춘다`() {
+        val qty = boughtGold()
+        fake.orders.clear(); fake.holdings.clear()
+        fake.manual(GOLD, "매수", qty)
+        at(10, 10)
+        executor.run(accountId)
+        sellNextDay()
+        assertEquals(0, sells().size)
+        assertContains(codes(), "POSITION_STOPPED")
+    }
+
+    @Test
+    fun `P1-3 앱 키를 바꾸면 전에 산 종목의 자동 매도를 멈춘다`() {
+        boughtGold()
+        assertEquals(200, call("PUT", "/api/v1/accounts/$accountId", login(), mapOf("apiKey" to "changed-key")).first)
+        mode(TradeMode.MOCK)
+        sellNextDay()
+        assertEquals(0, sells().size)
+        assertContains(codes(), "POSITION_STOPPED")
+    }
+
+    // ---------- 취소와 확인 필요 ----------
+
+    @Test
+    fun `P1-4 취소가 확인되지 않으면 남은 수량이 0이어도 한도에 포함한다`() {
+        fixture.stock(GOLD, "골든전자", TradeFixture.golden(), 1_000_000)
+        fixture.stock(DEAD, "골든화학", TradeFixture.golden(), 900_000)
+        mode(TradeMode.MOCK) { dailyBuyAmount = 500_000; maxPositions = 1 }
+        signalService.analyze(accountId)
+        fake.behavior = OrderBehavior.KEEP_OPEN
+        fake.hideRemaining = true
+        executor.run(accountId)
+        at(10, 1)
+        executor.run(accountId)
+        assertEquals(1, fake.orderCalls().size, "첫 주문이 아직 살아 있다")
+        assertEquals(OrderStatus.ACCEPTED, order().status)
+    }
+
+    @Test
+    fun `P1-5 키움 시계가 느려도 응답을 놓친 주문을 찾는다`() {
+        goldenSignal()
+        fake.behavior = OrderBehavior.ACCEPT_BUT_HANG
+        fake.clockSkewSeconds = -6
+        executor.run(accountId)
+        assertEquals(OrderStatus.UNKNOWN, order().status)
+        at(10, 1)
+        executor.run(accountId)
+        assertEquals(OrderStatus.FILLED, order().status)
+    }
+
+    @Test
+    fun `P1-5 비슷한 주문이 있으면 접수 안 됨으로 처리할 수 없고 번호로 연결한다`() {
+        goldenSignal()
+        fake.behavior = OrderBehavior.ACCEPT_BUT_HANG
+        fake.clockSkewSeconds = -300 // 자동으로 맞추기에는 시각이 너무 다르다
+        executor.run(accountId)
+        at(10, 3)
+        executor.run(accountId)
+        assertEquals(OrderStatus.UNKNOWN, order().status)
+
+        val token = login()
+        val path = "$base/orders/${order().id}"
+        val (status, answer) = call("POST", "$path/not-placed", token)
+        assertEquals(400, status, answer.toString())
+        assertContains(answer["message"].asText(), fake.orders.single().no)
+        assertEquals(OrderStatus.UNKNOWN, order().status)
+
+        assertEquals(listOf(fake.orders.single().no), call("GET", "$path/candidates", token).second.map { it["orderNo"].asText() })
+        assertEquals(400, call("POST", "$path/link", token, mapOf("orderNo" to "999")).first)
+        assertEquals(200, call("POST", "$path/link", token, mapOf("orderNo" to fake.orders.single().no.padStart(7, '0'))).first)
+        assertEquals(OrderStatus.FILLED, order().status)
+        assertEquals(1, fake.orderCalls().size)
+    }
+
+    @Test
+    fun `P1-5 키움 내역을 읽지 못하면 접수 안 됨으로 처리하지 않는다`() {
+        goldenSignal()
+        fake.behavior = OrderBehavior.HANG_WITHOUT_ACCEPT
+        executor.run(accountId)
+        at(10, 5)
+        fake.kiwoomReadFails = true
+        assertEquals(400, call("POST", "$base/orders/${order().id}/not-placed", login()).first)
+        assertEquals(OrderStatus.UNKNOWN, order().status)
+    }
+
+    // ---------- 하루 손실 ----------
+
+    @Test
+    fun `P1-6 오래전에 싸게 산 것을 전일 종가보다 낮게 팔면 오늘 손실이다`() {
+        goldenSignal(TradeMode.MOCK) { perStockAmount = 5_000_000 }
+        // 5,000원에 산 100주. 전일 종가 10,000원, 오늘 7,500원에 매도 → 매입가로는 +25만, 오늘로는 -25만
+        bought(FLAT, 100, 5_000, BASE_DATE.minusDays(20))
+        fake.holdings[FLAT] = com.ats.server.support.FakeBrokers.Holding(100, "보합상사", 5_000)
+        fake.prices[FLAT] = 7_500
+        broker.sync(accountId)
+        orders.save(
+            TradeOrder(
+                accountId = accountId, mode = TradeMode.MOCK, signalId = 0, idempotencyKey = "sold", stockCode = FLAT, stockName = "보합상사", side = Side.SELL, orderType = OrderType.MARKET, qty = 100, price = BigDecimal(7_500), reason = "",
+                status = OrderStatus.FILLED, orderDate = TRADE_DATE, requestedAt = clock.now.minusMinutes(5), filledQty = 100, filledPrice = BigDecimal(7_500), updatedAt = clock.now,
+            )
+        )
+        fake.holdings.clear()
+        executor.run(accountId)
+        assertEquals(0, fake.orderCalls().size)
+        assertContains(codes(), "LOSS_LIMIT")
+    }
+
+    // ---------- 되돌리기와 기동 ----------
+
+    @Test
+    fun `P1-7 1단계가 쓰는 token 테이블에는 아무것도 쓰지 않는다`() {
+        jdbc.execute("create table if not exists token (token_id bigint auto_increment primary key, token varchar(1000) not null, token_type varchar(200) not null, expired_dt timestamp, api_name varchar(50), member_id varchar(50), created_at timestamp, updated_at timestamp)")
+        goldenSignal()
+        executor.run(accountId)
+        assertTrue(fake.calls.any { it.api == "token" } && fake.calls.any { it.api == "tokenP" }, "키움과 한투 토큰을 모두 받았다")
+        assertEquals(0, jdbc.queryForObject("select count(*) from token", Int::class.java))
+    }
+
+    @Test
+    fun `P1-8 db 002를 실행하지 않은 DB에서는 기동하지 않는다`() {
+        val error = assertThrows<Exception> {
+            SpringApplication(AutomatedTradingSystemApiApplication::class.java).run(
+                "--spring.config.location=classpath:/ats-test.yml", "--spring.datasource.url=jdbc:h2:mem:empty;MODE=MySQL", "--spring.jpa.hibernate.ddl-auto=none", "--server.port=0",
+            ).close()
+        }
+        assertContains(generateSequence<Throwable>(error) { it.cause }.map { it.message.orEmpty() }.joinToString(), "db/002_autotrade.sql")
+    }
+
+    // ---------- P2 ----------
+
+    @Test
+    fun `하루 주문 수를 다 써도 매도는 한다`() {
+        val qty = boughtGold()
+        settings.findById(accountId).get().let { it.dailyOrderCount = 1; settings.save(it) }
+        signals.deleteAll()
+        signal(GOLD, Decision.SELL, BASE_DATE)
+        at(10, 10)
+        executor.run(accountId)
+        assertEquals(qty.toString(), sells().single().body!!["ord_qty"].asText())
+    }
+
+    @Test
+    fun `요청 초과로 거부된 매도만 다시 내고, 매수와 다른 거부는 다시 내지 않는다`() {
+        val qty = boughtGold()
+        fake.behavior = OrderBehavior.TOO_MANY
+        sellNextDay()
+        assertEquals(OrderStatus.THROTTLED, orders.findAll().last().status)
+        fake.behavior = OrderBehavior.FILL
+        at(10, 1, day = 1)
+        executor.run(accountId)
+        executor.run(accountId)
+        assertEquals(2, sells().size)
+        assertEquals(1, fake.orders.count { it.side == "매도" })
+        assertEquals(qty, fake.orders.single { it.side == "매도" }.filled)
+    }
+
+    @Test
+    fun `요청 초과가 이어지면 세 번까지만 낸다`() {
+        boughtGold()
+        fake.behavior = OrderBehavior.TOO_MANY
+        sellNextDay()
+        repeat(5) { at(10, 1 + it, day = 1); executor.run(accountId) }
+        assertEquals(3, sells().size)
+    }
+
+    @Test
+    fun `요청 초과로 거부된 매수는 다시 내지 않는다`() {
+        goldenSignal()
+        fake.behavior = OrderBehavior.TOO_MANY
+        repeat(3) { at(10, it); executor.run(accountId) }
+        assertEquals(1, fake.orderCalls().size)
+    }
+
+    @Test
+    fun `다른 회원이 같은 계좌나 같은 앱 키를 등록해도 한 번만 주문한다`() {
+        goldenSignal()
+        val other = fixture.member("other@test.dev")
+        val sameNumber = fixture.account(other, key = "another-key", number = "5000-0001-11")
+        val sameKey = fixture.account(other, number = "7000-0001")
+        for (copy in listOf(sameNumber, sameKey)) {
+            settings.save(TradeSetting(copy.memberAccountId!!, TradeMode.MOCK, updatedAt = clock.now))
+            signalService.analyze(copy.memberAccountId!!)
+            executor.run(copy.memberAccountId!!)
+        }
+        executor.run(accountId)
+        assertEquals(1, fake.orderCalls().size)
+
+        settings.save(TradeSetting(sameKey.memberAccountId!!, TradeMode.OFF, updatedAt = clock.now))
+        val (status, answer) = call("POST", "/api/v1/trade/accounts/${sameKey.memberAccountId}/mode", login("other@test.dev"), mapOf("mode" to "MOCK"))
+        assertEquals(400, status, answer.toString())
+    }
+
+    @Test
+    fun `모의 실행은 실제 잔고가 아니라 가상 현금으로 산다`() {
+        goldenSignal(TradeMode.DRY_RUN)
+        fake.cash = 0
+        executor.run(accountId)
+        assertEquals(OrderStatus.FILLED, order().status, codes().toString())
+        val left = call("GET", base, login()).second["virtualCashLeft"].asLong()
+        val paid = (order().price * order().qty.toBigDecimal()).toLong()
+        assertTrue(left in 10_000_000 - paid - 1_000 until 10_000_000 - paid, "수수료까지 뺀다: $left")
+
+        orders.deleteAll(); logs.deleteAll()
+        gold().let { it.status = SignalStatus.WAITING; signals.save(it) }
+        mode(TradeMode.DRY_RUN) { virtualCash = 1_000 }
+        fake.cash = 10_000_000
+        executor.run(accountId)
+        assertEquals(0, orders.count())
+        assertContains(codes(), "LIMIT_AMOUNT")
+    }
+
+    @Test
+    fun `한투가 응답하지 않으면 기다리지 않고 주문하지 않는다`() {
+        goldenSignal()
+        fake.kisHangs = true
+        val start = System.nanoTime()
+        executor.run(accountId)
+        assertTrue((System.nanoTime() - start) / 1_000_000 < 2_900, "가짜 서버가 끊기 전에 먼저 끊는다")
+        assertEquals(0, fake.orderCalls().size)
+        assertContains(codes(), "NO_QUOTE")
+    }
+
+    @Test
+    fun `실거래가 아닌 보유분만 모의 실행으로 표시한다`() {
+        boughtGold()
+        fake.holdings.clear()
+        broker.sync(accountId)
+        val token = login()
+        assertEquals(false, call("GET", base, token).second["holdings"].single()["simulated"].asBoolean())
+        orders.deleteAll()
+        bought(GOLD, 3, 1_000, BASE_DATE, TradeMode.DRY_RUN)
+        mode(TradeMode.DRY_RUN)
+        assertEquals(true, call("GET", base, token).second["holdings"].single()["simulated"].asBoolean())
+    }
+}

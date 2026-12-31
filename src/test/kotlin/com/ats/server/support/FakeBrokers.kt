@@ -26,6 +26,8 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     class Order(
         val no: String, val code: String, val name: String, val side: String, val qty: Long, val price: Long, val market: Boolean,
         val at: LocalDateTime, var filled: Long, var remaining: Long, var filledPrice: Long,
+        /** 취소 주문이면 원래 주문의 번호 */
+        val cancels: String? = null,
     )
 
     data class Call(val server: String, val api: String, val auth: String?, val body: JsonNode?)
@@ -42,7 +44,11 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     val prices = ConcurrentHashMap<String, Long>()
     val basePrices = ConcurrentHashMap<String, Long>()
     val names = ConcurrentHashMap<String, String>()
+    /** 수정주가(FID_ORG_ADJ_PRC=0). 원주가(1)를 요청하면 rawBars를 준다. */
     val adjustedBars = ConcurrentHashMap<String, List<Pair<LocalDate, Long>>>()
+    val rawBars = ConcurrentHashMap<String, List<Pair<LocalDate, Long>>>()
+    /** 거래가 없던 날 */
+    val zeroVolumeDays = ConcurrentHashMap<String, Set<LocalDate>>()
     val holidays = CopyOnWriteArrayList<LocalDate>()
 
     @Volatile var behavior = OrderBehavior.FILL
@@ -52,6 +58,13 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     @Volatile var quoteAgeSeconds = 1L
     @Volatile var kiwoomReadFails = false
     @Volatile var rejectNextToken = false
+    /** 앱 키에 연결된 실제 계좌번호 */
+    @Volatile var accountNumber = "5000000111"
+    /** 키움 시계가 이 서버보다 몇 초 빠른지. 음수면 느리다. */
+    @Volatile var clockSkewSeconds = 0L
+    /** 접수된 주문의 남은 수량을 0으로 알려준다. */
+    @Volatile var hideRemaining = false
+    @Volatile var kisHangs = false
     @Volatile var riskFlags: Map<String, String> = emptyMap()
 
     val url: String get() = "http://127.0.0.1:${server.address.port}"
@@ -70,9 +83,14 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     }
 
     fun reset() {
-        calls.clear(); holdings.clear(); orders.clear(); prices.clear(); basePrices.clear(); names.clear(); adjustedBars.clear(); holidays.clear()
+        calls.clear(); holdings.clear(); orders.clear(); prices.clear(); basePrices.clear(); names.clear(); adjustedBars.clear(); rawBars.clear(); zeroVolumeDays.clear(); holidays.clear()
         behaviors.clear(); behavior = OrderBehavior.FILL; cash = 10_000_000; quoteAgeSeconds = 1; kiwoomReadFails = false; rejectNextToken = false; riskFlags = emptyMap()
+        accountNumber = "5000000111"; clockSkewSeconds = 0; hideRemaining = false; kisHangs = false
     }
+
+    /** 사용자가 키움 앱에서 직접 낸 주문 */
+    fun manual(code: String, side: String, qty: Long, at: LocalDateTime = LocalDateTime.now(clock)): Order =
+        Order(sequence.incrementAndGet().toString(), code, names[code] ?: code, side, qty, prices.getValue(code), true, at, 0, qty, 0).also { orders += it; fill(it) }
 
     fun orderCalls(server: String? = null) = calls.filter { it.api in ORDER_APIS && (server == null || it.server == server) }
 
@@ -104,6 +122,7 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
         if (kiwoomReadFails) return reply(exchange, mapOf("return_code" to 1, "return_msg" to "점검 중"), 500)
         when (api) {
             "kt00001" -> reply(exchange, mapOf("return_code" to 0, "entr" to pad(cash), "ord_alow_amt" to pad(cash), "100stk_ord_alow_amt" to pad(cash)))
+            "ka00001" -> reply(exchange, mapOf("return_code" to 0, "acctNo" to accountNumber))
             "kt00018" -> {
                 val rows = holdings.filterValues { it.qty > 0 }.map { (code, h) ->
                     val price = prices[code] ?: h.avgPrice
@@ -129,9 +148,9 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
                 val date = LocalDate.parse(body["ord_dt"].asText(), DateTimeFormatter.BASIC_ISO_DATE)
                 reply(exchange, mapOf("return_code" to 0, "acnt_ord_cntr_prps_dtl" to orders.filter { it.at.toLocalDate() == date }.map {
                     mapOf(
-                        "ord_no" to it.no.padStart(7, '0'), "ori_ord" to "0000000", "stk_cd" to "A${it.code}", "stk_nm" to it.name, "io_tp_nm" to "현금${it.side}",
-                        "trde_tp" to if (it.market) "시장가" else "보통", "mdfy_cncl" to "", "ord_tm" to it.at.format(DateTimeFormatter.ofPattern("HH:mm:ss")),
-                        "ord_qty" to pad(it.qty), "ord_uv" to pad(if (it.market) 0 else it.price), "cntr_qty" to pad(it.filled), "cntr_uv" to pad(it.filledPrice), "ord_remnq" to pad(it.remaining),
+                        "ord_no" to it.no.padStart(7, '0'), "ori_ord" to (it.cancels ?: "").padStart(7, '0'), "stk_cd" to "A${it.code}", "stk_nm" to it.name, "io_tp_nm" to "현금${it.side}",
+                        "trde_tp" to if (it.market) "시장가" else "보통", "mdfy_cncl" to if (it.cancels == null) "" else "취소", "cnfm_qty" to pad(if (it.cancels == null) 0 else it.qty), "ord_tm" to it.at.format(DateTimeFormatter.ofPattern("HH:mm:ss")),
+                        "ord_qty" to pad(it.qty), "ord_uv" to pad(if (it.market) 0 else it.price), "cntr_qty" to pad(it.filled), "cntr_uv" to pad(it.filledPrice), "ord_remnq" to pad(if (hideRemaining) 0 else it.remaining),
                     )
                 }))
             }
@@ -150,12 +169,14 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
         }
         val number = sequence.incrementAndGet().toString()
         if (api == "kt10003") {
-            orders.first { it.no == body["orig_ord_no"].asText().trimStart('0') }.remaining = 0
+            val original = orders.first { it.no == body["orig_ord_no"].asText().trimStart('0') }
+            orders += Order(number, code, original.name, original.side, original.remaining, 0, false, LocalDateTime.now(clock), 0, 0, 0, cancels = original.no)
+            original.remaining = 0
         } else {
             val market = body["trde_tp"].asText() == "3"
             val qty = body["ord_qty"].asText().toLong()
             val price = if (market) prices.getValue(code) else body["ord_uv"].asText().toLong()
-            val order = Order(number, code, names[code] ?: code, if (api == "kt10000") "매수" else "매도", qty, price, market, LocalDateTime.now(clock), 0, qty, 0)
+            val order = Order(number, code, names[code] ?: code, if (api == "kt10000") "매수" else "매도", qty, price, market, LocalDateTime.now(clock).plusSeconds(clockSkewSeconds), 0, qty, 0)
             orders += order
             if (behavior != OrderBehavior.KEEP_OPEN) fill(order)
         }
@@ -183,6 +204,7 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     }
 
     private fun kis(exchange: HttpExchange, api: String) {
+        if (kisHangs) { Thread.sleep(3_000); return exchange.close() }
         val query = (exchange.requestURI.query ?: "").split("&").filter { "=" in it }.associate { it.substringBefore("=") to it.substringAfter("=") }
         val code = query["FID_INPUT_ISCD"].orEmpty()
         val price = prices[code]
@@ -201,8 +223,8 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
                 "output1" to mapOf("aspr_acpt_hour" to LocalDateTime.now(clock).minusSeconds(quoteAgeSeconds).format(DateTimeFormatter.ofPattern("HHmmss"))),
                 "output2" to mapOf("stck_prpr" to "$price"),
             ))
-            "FHKST03010100" -> reply(exchange, mapOf("rt_cd" to "0", "msg1" to "", "output2" to adjustedBars[code].orEmpty().map { (date, close) ->
-                mapOf("stck_bsop_date" to date.format(DateTimeFormatter.BASIC_ISO_DATE), "stck_clpr" to "$close", "stck_oprc" to "$close", "stck_hgpr" to "$close", "stck_lwpr" to "$close", "acml_vol" to "1000", "acml_tr_pbmn" to "${close * 1000}")
+            "FHKST03010100" -> reply(exchange, mapOf("rt_cd" to "0", "msg1" to "", "output2" to (if (query["FID_ORG_ADJ_PRC"] == "0") adjustedBars else rawBars)[code].orEmpty().map { (date, close) ->
+                mapOf("stck_bsop_date" to date.format(DateTimeFormatter.BASIC_ISO_DATE), "stck_clpr" to "$close", "stck_oprc" to "$close", "stck_hgpr" to "$close", "stck_lwpr" to "$close", "acml_vol" to if (date in zeroVolumeDays[code].orEmpty()) "0" else "1000", "acml_tr_pbmn" to "${close * 1000}")
             }))
             else -> reply(exchange, mapOf("rt_cd" to "1", "msg1" to "없는 API"))
         }

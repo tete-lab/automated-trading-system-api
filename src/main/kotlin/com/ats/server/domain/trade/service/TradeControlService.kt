@@ -1,5 +1,9 @@
 package com.ats.server.domain.trade.service
 
+import com.ats.server.domain.trade.entity.BrokerOrder
+import com.ats.server.domain.trade.repository.BrokerOrderRepository
+import com.ats.server.domain.trade.repository.TradePositionStopRepository
+import com.ats.server.domain.trade.rule.OrderReconciler
 import com.ats.server.domain.account.entity.MemberAccount
 import com.ats.server.domain.account.repository.MemberAccountRepository
 import com.ats.server.domain.trade.dto.TradeSettingDto
@@ -34,6 +38,9 @@ class TradeControlService(
     private val settings: TradeSettingRepository,
     private val orders: TradeOrderRepository,
     private val broker: BrokerSyncService,
+    private val brokerOrders: BrokerOrderRepository,
+    private val stops: TradePositionStopRepository,
+    private val duplicates: DuplicateAccounts,
     private val kiwoom: KiwoomTradeClient,
     private val logs: TradeLogService,
     private val clock: Clock,
@@ -81,6 +88,7 @@ class TradeControlService(
             setting.maxPositions = req.maxPositions
             setting.dailyLossLimit = req.dailyLossLimit
             setting.maxQuoteAgeSec = req.maxQuoteAgeSec
+            setting.virtualCash = req.virtualCash
             logs.event(accountId, setting.mode, "SETTING_CHANGED", describe(req))
         }
     }
@@ -90,17 +98,17 @@ class TradeControlService(
         val scope = if (req.sellScope == SellScope.ALL) "계좌 전체 보유" else "자동매매분만"
         return "규칙 변경: $cross, RSI(${req.rsiPeriod}) ${req.buyRsi}/${req.sellRsi}, 매수 ${req.buyCombine}, 매도 ${req.sellCombine}, " +
             "매도 대상 $scope(${if (req.sellOrderType == OrderType.MARKET) "시장가" else "지정가"}), 1회 ${req.perOrderAmount}원, 하루 매수 ${req.dailyBuyAmount}원, " +
-            "하루 ${req.dailyOrderCount}건, 종목당 ${req.perStockAmount}원, 최대 ${req.maxPositions}종목, 하루 손실 ${req.dailyLossLimit}원, 시세 ${req.maxQuoteAgeSec}초"
+            "하루 ${req.dailyOrderCount}건, 종목당 ${req.perStockAmount}원, 최대 ${req.maxPositions}종목, 하루 손실 ${req.dailyLossLimit}원, 시세 ${req.maxQuoteAgeSec}초, 가상 현금 ${req.virtualCash}원"
     }
 
-    fun changeMode(memberId: Long, accountId: Long, mode: TradeMode, confirmAccountNum: String?) =
+    fun changeMode(memberId: Long, accountId: Long, mode: TradeMode, confirmAccountNum: String?) {
+        val verifiedKey = if (mode == TradeMode.LIVE) verifyLiveAccount(findMine(memberId, accountId), confirmAccountNum) else null
         change(memberId, accountId) { setting ->
             val account = accounts.findById(accountId).orElseThrow()
             val now = LocalDateTime.now(clock)
             val previous = setting.mode
             setting.mode = mode
             setting.liveConfirmedAt = if (mode == TradeMode.LIVE) now else null
-            if (mode == TradeMode.LIVE) requireConfirmation(account, confirmAccountNum)
             if (mode != TradeMode.OFF) {
                 // 정지 상태는 따로 풀어야 하므로 여기서는 나머지 조건만 본다.
                 val stopped = setting.stopped
@@ -109,8 +117,13 @@ class TradeControlService(
                 setting.stopped = stopped
                 if (problem != null) throw BadRequestException(problem.message) // 트랜잭션이 되돌려져 이전 모드가 그대로 남는다
             }
+            if (mode.sendsOrders && duplicates.sendingWith(account).isNotEmpty()) {
+                throw BadRequestException("같은 키움 계좌나 앱 키가 다른 등록에서 이미 자동매매 중입니다. 주문이 두 번 나가지 않도록 한 곳에서만 켤 수 있습니다.")
+            }
+            if (mode == TradeMode.LIVE) requireSameKey(account, verifiedKey)
             logs.event(accountId, mode, "MODE_CHANGED", "거래 모드를 $previous 에서 $mode (으)로 바꿨습니다.")
         }
+    }
 
     /** 새 주문을 바로 막는다. 이미 접수된 주문은 그대로 남으므로 따로 취소해야 한다. */
     fun stop(memberId: Long, accountId: Long) = change(memberId, accountId) { setting ->
@@ -119,13 +132,17 @@ class TradeControlService(
         logs.event(accountId, setting.mode, "STOPPED", "즉시 정지했습니다.")
     }
 
-    fun resume(memberId: Long, accountId: Long, confirmAccountNum: String?) = change(memberId, accountId) { setting ->
-        if (setting.mode == TradeMode.LIVE) {
-            requireConfirmation(accounts.findById(accountId).orElseThrow(), confirmAccountNum)
-            setting.liveConfirmedAt = LocalDateTime.now(clock)
+    fun resume(memberId: Long, accountId: Long, confirmAccountNum: String?) {
+        val mine = findMine(memberId, accountId)
+        val verifiedKey = if (settingOf(accountId).mode == TradeMode.LIVE) verifyLiveAccount(mine, confirmAccountNum) else null
+        change(memberId, accountId) { setting ->
+            if (setting.mode == TradeMode.LIVE) {
+                requireSameKey(accounts.findById(accountId).orElseThrow(), verifiedKey)
+                setting.liveConfirmedAt = LocalDateTime.now(clock)
+            }
+            setting.stopped = false
+            logs.event(accountId, setting.mode, "RESUMED", "정지를 풀었습니다.")
         }
-        setting.stopped = false
-        logs.event(accountId, setting.mode, "RESUMED", "정지를 풀었습니다.")
     }
 
     /** 접수된 자동매매 주문의 남은 수량을 취소한다. 정지 중에도 쓸 수 있다. */
@@ -148,14 +165,83 @@ class TradeControlService(
         return message
     }
 
-    /** 확인 필요 주문을 사용자가 키움에서 확인한 뒤 정리한다. 접수되지 않은 것으로만 처리할 수 있다. */
-    fun confirmNotPlaced(memberId: Long, accountId: Long, orderId: Long) = change(memberId, accountId) { setting ->
-        val order = findOrder(accountId, orderId)
-        if (order.status != OrderStatus.UNKNOWN) throw BadRequestException("확인이 필요한 주문이 아닙니다.")
-        order.status = OrderStatus.NOT_SENT
-        order.message = "사용자가 키움에서 접수되지 않은 것을 확인했습니다."
-        order.updatedAt = LocalDateTime.now(clock)
-        logs.event(accountId, setting.mode, "RESOLVED", "주문 ${order.id}을(를) 접수되지 않은 것으로 처리했습니다.")
+    /** 확인 필요 주문에 연결할 수 있는 키움 주문. 마지막으로 동기화한 내역에서 찾는다. */
+    fun linkCandidates(memberId: Long, accountId: Long, orderId: Long): List<BrokerOrder> {
+        findMine(memberId, accountId)
+        return linkable(findOrder(accountId, orderId))
+    }
+
+    /** 확인 필요 주문을 사용자가 고른 키움 주문번호에 연결한다. 체결과 상태는 그 주문의 내역을 따른다. */
+    fun link(memberId: Long, accountId: Long, orderId: Long, orderNo: String): String {
+        findMine(memberId, accountId)
+        requireUnlinked(findOrder(accountId, orderId))
+        broker.sync(accountId) ?: throw BadRequestException(SYNC_NEEDED)
+        val number = orderNo.trim().trimStart('0')
+        change(memberId, accountId) { setting ->
+            val order = findOrder(accountId, orderId)
+            if (order.brokerOrderNo == number) return@change // 방금 동기화하면서 같은 주문으로 맞춰졌다
+            requireUnlinked(order)
+            if (linkable(order).none { it.orderNo == number }) {
+                throw BadRequestException("연결할 수 없는 주문번호입니다. 같은 날, 같은 종목, 같은 매매 방향과 수량이고 다른 자동 주문에 연결되지 않은 주문만 고를 수 있습니다.")
+            }
+            order.brokerOrderNo = number
+            order.status = OrderStatus.ACCEPTED
+            order.message = "사용자가 키움 주문 $number 에 연결했습니다."
+            order.updatedAt = LocalDateTime.now(clock)
+            logs.event(accountId, setting.mode, "LINKED", "주문 ${order.id}을(를) 키움 주문 $number 에 연결했습니다.")
+        }
+        return if (broker.sync(accountId) != null) "키움 주문 $number 에 연결했습니다." else "연결했습니다. 체결 결과는 다음 동기화 때 반영됩니다."
+    }
+
+    /**
+     * 확인 필요 주문을 사용자가 키움에서 확인한 뒤 접수되지 않은 것으로 정리한다.
+     * 지금 키움 내역을 읽을 수 없거나 우리 주문일 수 있는 주문이 있으면 막는다. 잘못 정리하면 한도에서 빠져 더 살 수 있다.
+     */
+    fun confirmNotPlaced(memberId: Long, accountId: Long, orderId: Long) {
+        findMine(memberId, accountId)
+        val before = findOrder(accountId, orderId)
+        if (before.status != OrderStatus.UNKNOWN) throw BadRequestException("확인이 필요한 주문이 아닙니다.")
+        if (before.requestedAt.isAfter(LocalDateTime.now(clock).minusMinutes(1))) throw BadRequestException("키움 내역에 늦게 나타날 수 있습니다. 1분 뒤에 다시 확인하세요.")
+        broker.sync(accountId) ?: throw BadRequestException(SYNC_NEEDED)
+        change(memberId, accountId) { setting ->
+            val order = findOrder(accountId, orderId)
+            if (order.status != OrderStatus.UNKNOWN) throw BadRequestException("방금 키움 주문내역에서 찾아 맞췄습니다. 화면을 새로 고치세요.")
+            val similar = linkable(order).filter { OrderReconciler.maybeOurs(order, it) }
+            if (similar.isNotEmpty()) {
+                throw BadRequestException("키움에 비슷한 주문이 있어 접수되지 않은 것으로 처리할 수 없습니다. 주문번호 ${similar.joinToString { it.orderNo }} 중에서 골라 연결하세요.")
+            }
+            if (order.brokerOrderNo == null) {
+                order.status = OrderStatus.NOT_SENT
+                order.message = "사용자가 키움에서 접수되지 않은 것을 확인했습니다."
+            } else {
+                // 접수는 됐지만 지난 내역에서 찾을 수 없는 주문
+                order.status = OrderStatus.EXPIRED
+                order.message = "키움 내역에서 찾을 수 없어 사용자가 확인하고 끝냈습니다."
+            }
+            order.updatedAt = LocalDateTime.now(clock)
+            logs.event(accountId, setting.mode, "RESOLVED", "주문 ${order.id}: ${order.message}")
+        }
+    }
+
+    private fun requireUnlinked(order: TradeOrder) {
+        if (order.status != OrderStatus.UNKNOWN || order.brokerOrderNo != null) throw BadRequestException("주문번호를 연결할 수 있는 주문이 아닙니다.")
+    }
+
+    private fun linkable(order: TradeOrder): List<BrokerOrder> {
+        val used = orders.findAllByAccountIdAndOrderDateIn(order.accountId, listOf(order.orderDate)).mapNotNull { it.brokerOrderNo }.toSet()
+        return brokerOrders.findAllByAccountIdAndOrderDate(order.accountId, order.orderDate).filter { it.orderNo !in used && OrderReconciler.linkable(order, it) }
+    }
+
+    /** 멈춘 종목을 자동매매에서 제외한다. 지금까지 산 것은 사용자의 주식이 되고, 다음 신호부터 새로 거래할 수 있다. */
+    fun releasePosition(memberId: Long, accountId: Long, stockCode: String) = change(memberId, accountId) { setting ->
+        val now = LocalDateTime.now(clock)
+        if (orders.findAllByAccountIdAndStatusIn(accountId, OrderStatus.entries.filter { it.open }).any { it.stockCode == stockCode }) {
+            throw BadRequestException("이 종목에 끝나지 않은 자동 주문이 있습니다. 주문을 먼저 정리하세요.")
+        }
+        val active = stops.findAllByAccountIdAndReleasedAtIsNullOrderByStockName(accountId).filter { it.stockCode == stockCode }
+        if (active.isEmpty()) throw BadRequestException("자동매매를 멈춘 종목이 아닙니다.")
+        active.forEach { it.releasedAt = now }
+        logs.event(accountId, setting.mode, "POSITION_RELEASED", "${active.first().stockName}을(를) 자동매매에서 제외했습니다. 지금 가진 수량은 자동으로 팔지 않습니다.")
     }
 
     private fun findOrder(accountId: Long, orderId: Long): TradeOrder = orders.findByIdAndAccountId(orderId, accountId)
@@ -171,10 +257,35 @@ class TradeControlService(
         }
     }
 
-    private fun requireConfirmation(account: MemberAccount, entered: String?) {
+    /**
+     * 사용자가 입력한 번호, 등록한 번호, 앱 키의 실제 계좌번호가 모두 같아야 한다. 하나라도 확인할 수 없으면 켜지 않는다.
+     * 확인한 앱 키를 돌려준다. 저장할 때 키가 그대로인지 다시 본다.
+     */
+    private fun verifyLiveAccount(account: MemberAccount, entered: String?): String? {
         fun digits(value: String) = value.filter { it.isLetterOrDigit() }
         if (entered == null || digits(entered) != digits(account.accountNum)) {
             throw BadRequestException("실거래를 켜려면 이 계좌의 계좌번호를 정확히 입력해야 합니다.")
         }
+        if (!liveEnabled) throw BadRequestException("서버에서 실거래가 허용되지 않았습니다. (ATS_LIVE_TRADING_ENABLED)")
+        if (account.isVirtual == "Y") throw BadRequestException("실거래 계좌가 아닙니다.")
+        val actual = try {
+            digits(broker.accountNumber(account))
+        } catch (e: Exception) {
+            throw BadRequestException("앱 키의 실제 계좌번호를 키움에서 확인하지 못해 실거래를 켜지 않았습니다. 잠시 뒤 다시 시도하세요.")
+        }
+        // 키움은 뒤에 계좌 종류 2자리를 붙인 10자리로 답한다.
+        val registered = digits(account.accountNum)
+        if (registered != actual && !(registered.length == 8 && actual.length == 10 && actual.startsWith(registered))) {
+            throw BadRequestException("등록한 계좌번호와 앱 키의 실제 계좌가 다릅니다. 설정에서 계좌번호와 앱 키를 확인하세요.")
+        }
+        return account.apiKey
+    }
+
+    private fun requireSameKey(account: MemberAccount, verifiedKey: String?) {
+        if (verifiedKey == null || account.apiKey != verifiedKey) throw BadRequestException("확인하는 동안 설정이 바뀌었습니다. 다시 시도하세요.")
+    }
+
+    companion object {
+        private const val SYNC_NEEDED = "키움 주문내역을 읽지 못해 처리하지 않았습니다. 잠시 뒤 다시 시도하세요."
     }
 }

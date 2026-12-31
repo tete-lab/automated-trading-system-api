@@ -42,7 +42,7 @@ object TechnicalIndicators {
         return result
     }
 
-    // 3. RSI (상대강도지수) - Python rolling mean 로직
+    // 3. RSI (상대강도지수) - 단순평균 방식(Cutler). 많은 차트가 쓰는 Wilder 방식과 값이 다르다.
     fun rsi(prices: List<Double>, period: Int): Double? {
         if (prices.size <= period) return null
 
@@ -55,6 +55,7 @@ object TechnicalIndicators {
         val gains = relevantDeltas.map { if (it > 0) it else 0.0 }.average()
         val losses = relevantDeltas.map { if (it < 0) -it else 0.0 }.average()
 
+        if (gains == 0.0 && losses == 0.0) return 50.0 // 가격 변화가 없으면 과열도 침체도 아니다
         if (losses == 0.0) return 100.0 // 하락이 없으면 RSI 100
 
         val rs = gains / losses

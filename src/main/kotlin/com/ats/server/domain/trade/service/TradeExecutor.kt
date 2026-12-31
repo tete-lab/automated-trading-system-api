@@ -18,7 +18,6 @@ import com.ats.server.domain.trade.repository.TradeSettingRepository
 import com.ats.server.domain.trade.repository.TradeSignalRepository
 import com.ats.server.domain.trade.rule.AccountState
 import com.ats.server.domain.trade.rule.GuardResult
-import com.ats.server.domain.trade.rule.Ledger
 import com.ats.server.domain.trade.rule.OrderContext
 import com.ats.server.domain.trade.rule.OrderGuard
 import com.ats.server.domain.trade.rule.Quote
@@ -58,6 +57,8 @@ class TradeExecutor(
     private val broker: BrokerSyncService,
     private val kiwoom: KiwoomTradeClient,
     private val tokens: AccountTokenService,
+    private val ledgers: LedgerService,
+    private val duplicates: DuplicateAccounts,
     private val logs: TradeLogService,
     private val clock: Clock,
     @Value("\${ats.autotrade.live-enabled:false}") private val liveEnabled: Boolean,
@@ -117,12 +118,12 @@ class TradeExecutor(
         val side = signal.side()
         val today = LocalDate.now(clock)
         val before = settings.findById(signal.accountId).orElseThrow()
-        val ledgerBefore = ledger(signal.accountId, before.mode, today)
+        val ledgerBefore = ledgers.load(signal.accountId, before.mode, today)
         if (side == Side.SELL && before.sellScope == SellScope.AUTO_ONLY && signal.stockCode !in ledgerBefore.positions) {
             return deny(signal, before.mode, side, GuardResult.Denied("NOTHING_TO_SELL", "자동매매가 산 수량이 없습니다."))
         }
         // 느린 조회는 잠그기 전에 끝낸다. 손실 계산용 시세는 이번 실행에서 한 번씩만 받는다.
-        if (side == Side.BUY) ledgerBefore.positions.keys.forEach { code -> quotes.getOrPut(code) { market.quote(code) } }
+        if (side == Side.BUY) ledgerBefore.quotesNeeded.forEach { code -> quotes.getOrPut(code) { market.quote(code) } }
         val quote = market.quote(signal.stockCode)
         quotes[signal.stockCode] = quote
         val marketDay = market.day(today)
@@ -156,7 +157,11 @@ class TradeExecutor(
         if (signal == null || signal.status != SignalStatus.WAITING || signal.decision != signalBefore.decision) {
             return null to GuardResult.Denied("SIGNAL_CHANGED", "그 사이 신호가 처리되었거나 바뀌었습니다.")
         }
-        val ledger = ledger(signal.accountId, setting.mode, now.toLocalDate())
+        val ledger = ledgers.load(signal.accountId, setting.mode, now.toLocalDate())
+        // 두 등록이 동시에 켜져도 먼저 등록한 쪽만 주문한다.
+        if (setting.mode.sendsOrders && duplicates.sendingWith(account).any { it.memberAccountId!! < signal.accountId }) {
+            return null to GuardResult.Denied("DUPLICATE_ACCOUNT", "같은 키움 계좌나 앱 키가 다른 등록에서 이미 자동매매 중입니다.")
+        }
         val brokerAvailable = if (setting.mode.sendsOrders) {
             synced?.balance?.let { balance -> balance.holdings.firstOrNull { it.stockCode == signal.stockCode }?.availableQty ?: 0 }
         } else holdings.findAllByAccountId(signal.accountId).firstOrNull { it.stockCode == signal.stockCode }?.availableQty
@@ -165,8 +170,8 @@ class TradeExecutor(
             OrderContext(
                 now = now, setting = setting, account = account.tradeState(), liveEnabledOnServer = liveEnabled,
                 marketDay = marketDay, firstTradingDayOfYear = previousDay == null || previousDay.year < now.year,
-                side = side, stockCode = signal.stockCode, quote = quote, ledger = ledger, dayProfit = dayProfit(ledger, quotes),
-                orderable = orderable, brokerAvailable = brokerAvailable,
+                side = side, stockCode = signal.stockCode, quote = quote, ledger = ledger, dayProfit = ledger.dayProfit(quotes),
+                orderable = if (setting.mode.sendsOrders) orderable else setting.virtualCash + ledger.cashFlow.toLong(), brokerAvailable = brokerAvailable,
             )
         )
         if (result is GuardResult.Denied) {
@@ -175,10 +180,13 @@ class TradeExecutor(
         }
         result as GuardResult.Allowed
         val simulated = !setting.mode.sendsOrders
+        // 키움이 받지 않은 것이 확실한 매도만 번호를 붙여 다시 낸다. 그 밖에는 유일 키가 두 번째 주문을 막는다.
+        val throttled = orders.countByIdempotencyKeyStartingWithAndStatus(idempotencyKey(account, signal, side), OrderStatus.THROTTLED)
+        val key = idempotencyKey(account, signal, side) + if (throttled > 0) ":$throttled" else ""
         val order = orders.saveAndFlush(
             TradeOrder(
                 accountId = signal.accountId, mode = setting.mode, signalId = signal.id!!,
-                idempotencyKey = idempotencyKey(account, signal, side),
+                idempotencyKey = key,
                 stockCode = signal.stockCode, stockName = signal.stockName, side = side, orderType = result.type,
                 qty = result.qty, price = result.price, reason = signal.reason,
                 status = if (simulated) OrderStatus.FILLED else OrderStatus.SENDING,
@@ -194,21 +202,21 @@ class TradeExecutor(
     }
 
     private fun send(accountId: Long, order: TradeOrder, signal: TradeSignal) {
-        // 토큰 발급처럼 느린 준비를 먼저 끝내고, 보내기 직전에 정지와 모드를 다시 확인한다.
+        // 토큰 발급과 호출 간격 대기를 먼저 끝내고, 보내기 직전에 정지와 모드를 다시 확인한다.
         val result = try {
-            val account = accounts.findById(accountId).orElseThrow()
-            val session = broker.session(account)
-            val setting = settings.findById(accountId).orElseThrow()
-            val problem = if (setting.mode != order.mode) "거래 모드가 바뀌었습니다." else OrderGuard.modeProblem(setting, account.tradeState(), liveEnabled)?.message
-            if (problem != null) SendResult.NotSent(problem)
-            else kiwoom.order(session, order.side, order.stockCode, order.qty, order.price, order.orderType)
+            val session = broker.session(accounts.findById(accountId).orElseThrow())
+            kiwoom.order(session, order.side, order.stockCode, order.qty, order.price, order.orderType) {
+                val setting = settings.findById(accountId).orElseThrow()
+                if (setting.mode != order.mode) "거래 모드가 바뀌었습니다."
+                else OrderGuard.modeProblem(setting, accounts.findById(accountId).orElseThrow().tradeState(), liveEnabled)?.message
+            }
         } catch (e: Exception) {
             // order()는 전송 중 오류를 결과로 돌려준다. 여기로 오는 것은 토큰 발급 실패처럼 보내기 전 오류다.
             SendResult.NotSent("키움 접속 준비에 실패했습니다. (${e.javaClass.simpleName})")
         }
         val (status, message) = when (result) {
             is SendResult.Accepted -> OrderStatus.ACCEPTED to "키움 접수 (주문번호 ${result.orderNo})"
-            is SendResult.Rejected -> OrderStatus.REJECTED to result.message
+            is SendResult.Rejected -> (if (result.throttled) OrderStatus.THROTTLED else OrderStatus.REJECTED) to result.message
             is SendResult.NotSent -> OrderStatus.NOT_SENT to result.message
             is SendResult.Unknown -> OrderStatus.UNKNOWN to "${result.message} 다시 보내지 않고 주문내역으로 확인합니다."
         }
@@ -221,10 +229,22 @@ class TradeExecutor(
                 saved.message = message.take(500)
                 saved.brokerOrderNo = (result as? SendResult.Accepted)?.orderNo
                 saved.updatedAt = LocalDateTime.now(clock)
+                if (status == OrderStatus.THROTTLED && order.side == Side.SELL) retrySell(signal, order)
             }
         }
         logs.signal(signal, order.mode, order.side, status.name, "${order.describe()}: $message")
         if (result is SendResult.Rejected && result.authFailed) tokens.forget(accountId)
+    }
+
+    /** 보유분을 파는 주문은 놓치면 손실이 커질 수 있어, 키움이 받지 않은 것이 확실할 때만 다음 실행(1분 뒤)에서 새로 검사하고 다시 낸다. */
+    private fun retrySell(signal: TradeSignal, order: TradeOrder) {
+        val tried = orders.findAllByAccountIdAndOrderDateIn(order.accountId, listOf(order.orderDate)).count { it.signalId == order.signalId && it.status == OrderStatus.THROTTLED }
+        if (tried >= MAX_SELL_ATTEMPTS) return
+        signals.findById(signal.id!!).orElse(null)?.apply {
+            status = SignalStatus.WAITING
+            statusReason = "키움 요청 한도에 걸려 다시 시도합니다. ($tried/${MAX_SELL_ATTEMPTS}회)"
+            updatedAt = LocalDateTime.now(clock)
+        }
     }
 
     private fun deny(signal: TradeSignal, mode: TradeMode, side: Side, denied: GuardResult.Denied): TradeOrder? {
@@ -243,23 +263,9 @@ class TradeExecutor(
         }
     }
 
-    private fun ledger(accountId: Long, mode: TradeMode, today: LocalDate) = Ledger(orders.findAllByAccountIdAndModeOrderByIdAsc(accountId, mode), today)
-
-    /** 오늘 실현손익(매입가 기준) + 보유분의 오늘 평가 변동(전일 종가 기준, 오늘 산 것은 매입가 기준) */
-    private fun dayProfit(ledger: Ledger, quotes: Map<String, Quote?>): BigDecimal? {
-        var total = ledger.realizedToday
-        for (position in ledger.positions.values) {
-            val quote = quotes[position.stockCode] ?: return null
-            val older = (position.qty - position.boughtTodayQty).toBigDecimal()
-            total += quote.price * position.qty.toBigDecimal() - quote.basePrice * older - position.boughtTodayCost
-        }
-        return total.setScale(0, RoundingMode.HALF_UP)
-    }
-
-    /** 같은 키움 계좌를 두 번 등록해도 한 신호는 한 번만 주문되도록 계좌번호로 만든다. */
+    /** 같은 키움 계좌를 (다른 회원이라도) 두 번 등록해도 한 신호는 한 번만 주문되도록 계좌번호로 만든다. */
     private fun idempotencyKey(account: MemberAccount, signal: TradeSignal, side: Side): String {
-        val number = account.accountNum.filter { it.isLetterOrDigit() }
-        return "${account.member.memberId}:$number:${account.isVirtual}:${signal.baseDate}:${signal.stockCode}:$side"
+        return "${accountNumber(account.accountNum)}:${account.isVirtual}:${signal.baseDate}:${signal.stockCode}:$side"
     }
 
     private fun TradeSignal.side() = if (decision == Decision.BUY) Side.BUY else Side.SELL
@@ -268,5 +274,6 @@ class TradeExecutor(
 
     companion object {
         private val FEE_MARGIN = BigDecimal("1.005")
+        private const val MAX_SELL_ATTEMPTS = 3
     }
 }

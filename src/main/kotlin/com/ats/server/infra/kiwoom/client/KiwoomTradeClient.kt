@@ -45,6 +45,8 @@ data class KiwoomBalance(
 data class KiwoomOrderRow(
     val orderNo: String, val originalNo: String?, val stockCode: String, val stockName: String, val side: Side?, val kind: String,
     val time: LocalTime?, val qty: Long, val price: BigDecimal, val filledQty: Long, val filledPrice: BigDecimal, val remainingQty: Long,
+    /** 다른 주문(originalNo)을 취소하는 주문인지, 그리고 키움이 확인한 수량 */
+    val cancel: Boolean = false, val confirmedQty: Long = 0,
 )
 
 /** 조회 실패. authFailed면 토큰을 새로 받아야 한다. */
@@ -53,7 +55,8 @@ class KiwoomReadException(message: String, val authFailed: Boolean = false, caus
 /** 주문(취소)을 보낸 결과. 응답이 분명하지 않으면 절대 실패로 단정하지 않는다. */
 sealed interface SendResult {
     data class Accepted(val orderNo: String) : SendResult
-    data class Rejected(val message: String, val authFailed: Boolean) : SendResult
+    /** throttled: 요청이 많아 받지 않은 것이 확실함 (HTTP 429와 키움 오류 코드 1700~1702) */
+    data class Rejected(val message: String, val authFailed: Boolean, val throttled: Boolean = false) : SendResult
     /** 연결조차 되지 않아 증권사에 닿지 않은 것이 확실함 */
     data class NotSent(val message: String) : SendResult
     data class Unknown(val message: String) : SendResult
@@ -102,6 +105,9 @@ class KiwoomTradeClient(
         )
     }
 
+    /** ka00001 계좌번호조회. 이 앱 키에 연결된 실제 계좌번호 10자리 (뒤 2자리는 계좌 종류) */
+    fun accountNumber(session: KiwoomSession): String = read(session, "ka00001", emptyMap()).first().text("acctNo")
+
     /** kt00018 계좌평가잔고내역 */
     fun balance(session: KiwoomSession): KiwoomBalance {
         val pages = read(session, "kt00018", mapOf("qry_tp" to "1", "dmst_stex_tp" to "KRX"))
@@ -135,30 +141,38 @@ class KiwoomTradeClient(
         ),
     ).flatMap { it.rows("acnt_ord_cntr_prps_dtl") }.map { row ->
         val kind = row.path("io_tp_nm").asText().trim()
+        val originalNo = orderNo(row.path("ori_ord").asText()).ifEmpty { null }
+        val change = row.path("mdfy_cncl").asText().trim()
         KiwoomOrderRow(
             orderNo = orderNo(row.text("ord_no")),
-            originalNo = orderNo(row.path("ori_ord").asText()).ifEmpty { null },
+            originalNo = originalNo,
             stockCode = stockCode(row.text("stk_cd")),
             stockName = row.path("stk_nm").asText().trim(),
             side = if ("매수" in kind) Side.BUY else if ("매도" in kind) Side.SELL else null,
-            kind = listOf(kind, row.path("trde_tp").asText().trim(), row.path("mdfy_cncl").asText().trim()).filter { it.isNotEmpty() }.joinToString(" · "),
+            kind = listOf(kind, row.path("trde_tp").asText().trim(), change).filter { it.isNotEmpty() }.joinToString(" · "),
             time = runCatching { LocalTime.parse(row.path("ord_tm").asText().trim()) }.getOrNull(),
             qty = row.long("ord_qty"),
             price = row.long("ord_uv").toBigDecimal(),
             filledQty = row.long("cntr_qty"),
             filledPrice = row.long("cntr_uv").toBigDecimal(),
             remainingQty = row.long("ord_remnq"),
+            cancel = originalNo != null && ("취소" in change || "취소" in kind),
+            confirmedQty = row.path("cnfm_qty").asText().trim().toLongOrNull() ?: 0,
         )
     }
 
-    /** kt10000 매수, kt10001 매도. 한 번만 보내고 다시 시도하지 않는다. */
-    fun order(session: KiwoomSession, side: Side, stockCode: String, qty: Long, price: BigDecimal, type: OrderType): SendResult = send(
+    /**
+     * kt10000 매수, kt10001 매도. 한 번만 보내고 다시 시도하지 않는다.
+     * problem은 호출 간격을 기다린 뒤 보내기 바로 전에 부른다. 이유를 돌려주면 보내지 않는다.
+     */
+    fun order(session: KiwoomSession, side: Side, stockCode: String, qty: Long, price: BigDecimal, type: OrderType, problem: () -> String?): SendResult = send(
         session, if (side == Side.BUY) "kt10000" else "kt10001",
         mapOf(
             "dmst_stex_tp" to "KRX", "stk_cd" to stockCode, "ord_qty" to qty.toString(),
             "ord_uv" to if (type == OrderType.LIMIT) price.toBigIntegerExact().toString() else "",
             "trde_tp" to if (type == OrderType.LIMIT) "0" else "3", "cond_uv" to "",
         ),
+        problem,
     )
 
     /** kt10003 취소. 남은 수량을 모두 취소한다. */
@@ -167,7 +181,9 @@ class KiwoomTradeClient(
         mapOf("dmst_stex_tp" to "KRX", "orig_ord_no" to orderNo.padStart(7, '0'), "stk_cd" to stockCode, "cncl_qty" to "0"),
     )
 
-    private fun send(session: KiwoomSession, apiId: String, body: Map<String, String>): SendResult {
+    private fun send(session: KiwoomSession, apiId: String, body: Map<String, String>, problem: () -> String? = { null }): SendResult {
+        waitTurn(session, apiId)
+        problem()?.let { return SendResult.NotSent(it) }
         val response = try {
             post(session, apiId, "/api/dostk/ordr", body)
         } catch (e: ResourceAccessException) {
@@ -190,7 +206,9 @@ class KiwoomTradeClient(
             }
             // 응답 본문에 오류 코드가 있거나 요청 자체가 거절된 4xx만 거부로 본다. 시간 초과(408)와 5xx는 접수됐을 수 있다.
             status in 200..299 && code != null -> SendResult.Rejected("키움 거부: $message", authFailed(code, message))
-            status in 400..499 && status != 408 -> SendResult.Rejected("키움 거부(HTTP $status): $message", status == 401 || authFailed(code, message))
+            status in 400..499 && status != 408 -> SendResult.Rejected(
+                "키움 거부(HTTP $status): $message", status == 401 || authFailed(code, message), throttled = status == 429 && hasCode(THROTTLE_CODES, code, message),
+            )
             else -> SendResult.Unknown("키움 응답이 분명하지 않습니다. (HTTP $status)")
         }
     }
@@ -200,6 +218,7 @@ class KiwoomTradeClient(
         var nextKey: String? = null
         repeat(MAX_PAGES) {
             val response = try {
+                waitTurn(session, apiId)
                 post(session, apiId, "/api/dostk/acnt", body, nextKey)
             } catch (e: Exception) {
                 throw KiwoomReadException("키움 조회($apiId)에 실패했습니다. (${e.javaClass.simpleName})", cause = e)
@@ -221,7 +240,6 @@ class KiwoomTradeClient(
     }
 
     private fun post(session: KiwoomSession, apiId: String, path: String, body: Map<String, String>, nextKey: String? = null): ResponseEntity<String> {
-        waitTurn("${session.virtual}:$apiId")
         val headers = HttpHeaders().apply {
             contentType = MediaType("application", "json", Charsets.UTF_8)
             setBearerAuth(session.token)
@@ -234,7 +252,8 @@ class KiwoomTradeClient(
     }
 
     /** 같은 조회나 주문을 짧은 시간에 몰아 부르지 않는다. */
-    private fun waitTurn(key: String) {
+    private fun waitTurn(session: KiwoomSession, apiId: String) {
+        val key = "${session.virtual}:$apiId"
         val wait = synchronized(nextCallAt) {
             val now = System.nanoTime() / 1_000_000
             val at = maxOf(now, nextCallAt[key] ?: now)
@@ -250,8 +269,10 @@ class KiwoomTradeClient(
     private fun JsonNode.returnCode(): Int? = path("return_code").asText().trim().toIntOrNull()
 
     // 키움은 큰 분류 코드(3 등)만 return_code에 넣고 자세한 코드는 "[8005:...]"처럼 메시지에 넣기도 한다.
-    private fun authFailed(code: Int?, message: String): Boolean =
-        code in AUTH_CODES || EMBEDDED_CODE.find(message)?.groupValues?.get(1)?.toInt() in AUTH_CODES
+    private fun hasCode(codes: Set<Int>, code: Int?, message: String): Boolean =
+        code in codes || EMBEDDED_CODE.find(message)?.groupValues?.get(1)?.toInt() in codes
+
+    private fun authFailed(code: Int?, message: String): Boolean = hasCode(AUTH_CODES, code, message)
 
     /** 필요한 칸이 없거나 숫자가 아니면 0으로 넘기지 않고 멈춘다. */
     private fun JsonNode.long(field: String): Long = text(field).toBigDecimalOrNull()?.toLong()
@@ -272,6 +293,7 @@ class KiwoomTradeClient(
         private const val MAX_PAGES = 20
         private val CASH_CREDIT_TYPES = setOf("", "00")
         private val AUTH_CODES = setOf(8005, 8031, 8103)
-        private val EMBEDDED_CODE = Regex("\\[(\\d{3,5}):")
+        private val THROTTLE_CODES = setOf(1700, 1701, 1702)
+        private val EMBEDDED_CODE = Regex("""\[(\d{3,5})[:\]]""")
     }
 }

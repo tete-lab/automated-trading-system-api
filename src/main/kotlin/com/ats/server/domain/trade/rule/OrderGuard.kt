@@ -40,7 +40,7 @@ data class OrderContext(
     val ledger: Ledger,
     /** 자동매매분의 오늘 손익. 시세를 못 구해 계산할 수 없으면 null */
     val dayProfit: BigDecimal?,
-    /** 키움 주문가능금액. 모의 실행이면 null */
+    /** 쓸 수 있는 돈. 모의 실행이면 남은 가상 현금, 아니면 키움 주문가능금액 */
     val orderable: Long?,
     /** 키움 매매가능수량. 확인하지 못했으면 null */
     val brokerAvailable: Long?,
@@ -115,7 +115,7 @@ object OrderGuard {
         val pending = c.ledger.open.firstOrNull { it.stockCode == c.stockCode }
         return when {
             pending != null -> denied("ORDER_IN_PROGRESS", "이 종목에 끝나지 않은 주문이 있습니다. (주문 ${pending.id})")
-            c.ledger.ordersToday >= c.setting.dailyOrderCount -> denied("DAILY_COUNT", "하루 주문 수 한도(${c.setting.dailyOrderCount}건)에 도달했습니다.")
+            c.stockCode in c.ledger.stops -> denied("POSITION_STOPPED", "이 종목은 자동매매를 멈췄습니다. ${c.ledger.stops.getValue(c.stockCode).reason}")
             else -> null
         }
     }
@@ -123,6 +123,8 @@ object OrderGuard {
     private fun buy(c: OrderContext): GuardResult {
         val setting = c.setting
         val price = c.quote!!.price
+        // 한도 때문에 손실을 줄이는 매도까지 막히지 않게 매수에만 적용한다.
+        if (c.ledger.ordersToday >= setting.dailyOrderCount) return denied("DAILY_COUNT", "하루 주문 수 한도(${setting.dailyOrderCount}건)에 도달해 새로 사지 않습니다.")
         c.quote.buyBlockedReason?.let { return denied("RISKY_STOCK", "$it 종목은 사지 않습니다.") }
         if (setting.lossHaltDate == c.now.toLocalDate()) return denied("LOSS_LIMIT", "하루 손실 한도에 걸려 오늘은 새로 사지 않습니다.")
         val profit = c.dayProfit ?: return denied("LOSS_UNKNOWN", "보유 종목 시세를 다 가져오지 못해 하루 손실을 계산할 수 없습니다.")
@@ -132,13 +134,13 @@ object OrderGuard {
         if (c.stockCode !in c.ledger.activeStocks && c.ledger.activeStocks.size >= setting.maxPositions) {
             return denied("MAX_POSITIONS", "최대 보유 종목 수(${setting.maxPositions})에 도달했습니다.")
         }
-        if (setting.mode.sendsOrders && c.orderable == null) return denied("BALANCE_UNKNOWN", "키움 주문가능금액을 확인하지 못했습니다.")
+        val orderable = c.orderable ?: return denied("BALANCE_UNKNOWN", "키움 주문가능금액을 확인하지 못했습니다.")
 
-        val budgets = listOfNotNull(
+        val budgets = listOf(
             "1회 한도" to setting.perOrderAmount.toBigDecimal(),
             "하루 매수 한도의 남은 금액" to setting.dailyBuyAmount.toBigDecimal() - c.ledger.boughtToday,
             "종목당 한도의 남은 금액" to setting.perStockAmount.toBigDecimal() - c.ledger.invested(c.stockCode),
-            c.orderable?.let { "수수료를 뺀 주문가능금액" to it.toBigDecimal().divide(FEE_MARGIN, 0, RoundingMode.DOWN) },
+            (if (setting.mode.sendsOrders) "수수료를 뺀 주문가능금액" else "남은 가상 현금") to orderable.toBigDecimal().divide(FEE_MARGIN, 0, RoundingMode.DOWN),
         )
         val (name, budget) = budgets.minBy { it.second }
         val qty = budget.divide(price, 0, RoundingMode.DOWN).toLong()

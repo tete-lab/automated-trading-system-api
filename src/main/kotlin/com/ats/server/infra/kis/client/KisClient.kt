@@ -1,5 +1,6 @@
 package com.ats.server.infra.kis.client
 
+import org.springframework.beans.factory.annotation.Qualifier
 import com.ats.server.domain.apilog.entity.ApiLog
 import com.ats.server.domain.token.service.AppKeys
 import com.ats.server.domain.apilog.repository.ApiLogRepository
@@ -26,7 +27,7 @@ class KisClient(
     @Value("\${api.kis.base-url}") private val baseUrl: String,
     @Value("\${api.kis.mock-base-url}") private val mockUrl: String,
     @Value("\${api.main-api.is-mock:false}") private val isMock: Boolean,
-    private val restTemplate: RestTemplate
+    @Qualifier("brokerRestTemplate") private val restTemplate: RestTemplate
 ) {
     // 로거 설정
     private val log = LoggerFactory.getLogger(javaClass)
@@ -174,7 +175,7 @@ class KisClient(
         startDate: String, // YYYYMMDD
         endDate: String,   // YYYYMMDD
         periodCode: String = "D", // D:일, W:주, M:월, Y:년
-        orgAdjPrice: String = "1" // 1:수정주가반영
+        orgAdjPrice: String = RAW_PRICE // 저장된 과거 시세가 원주가라서 수집의 기본값은 바꾸지 않는다
     ): KisApiResult {
         val path = "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice"
         val url = "$targetUrl$path"
@@ -304,5 +305,11 @@ class KisClient(
             set("custtype", "P")
         }
         return callKisApi(uri.build().toUriString(), HttpMethod.GET, HttpEntity(null, headers), path)
+    }
+
+    companion object {
+        /** FID_ORG_ADJ_PRC 값. 한투 공식 예제: 0 수정주가, 1 원주가 */
+        const val ADJUSTED_PRICE = "0"
+        const val RAW_PRICE = "1"
     }
 }

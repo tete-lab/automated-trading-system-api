@@ -10,16 +10,13 @@ import com.ats.server.domain.trade.entity.TradeMode
 import com.ats.server.domain.trade.entity.TradeSignal
 import com.ats.server.domain.trade.repository.BrokerHoldingRepository
 import com.ats.server.domain.trade.repository.BrokerOrderRepository
-import com.ats.server.domain.trade.repository.TradeOrderRepository
 import com.ats.server.domain.trade.repository.TradeSettingRepository
 import com.ats.server.domain.trade.repository.TradeSignalRepository
 import com.ats.server.domain.trade.rule.Bar
-import com.ats.server.domain.trade.rule.Ledger
 import com.ats.server.domain.trade.rule.SignalConfig
 import com.ats.server.domain.trade.rule.SignalResult
 import com.ats.server.domain.trade.rule.SignalRule
 import com.ats.server.global.error.BadRequestException
-import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Service
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.TransactionDefinition
@@ -38,7 +35,7 @@ data class RankedStock(val stockCode: String, val rank: Int, val tradeValue: Big
 class SignalService(
     private val settings: TradeSettingRepository,
     private val signals: TradeSignalRepository,
-    private val orders: TradeOrderRepository,
+    private val ledgers: LedgerService,
     private val holdings: BrokerHoldingRepository,
     private val brokerOrders: BrokerOrderRepository,
     private val accounts: MemberAccountRepository,
@@ -73,10 +70,11 @@ class SignalService(
         val codes = (mine.keys + ranks.keys).toList()
         val names = masters.findAllById(codes).associate { it.stockCode to it.stockName }
 
-        val histories = codes.associateWith { daily.findPriceHistory(it, baseDate, PageRequest.of(0, HISTORY_BARS)).reversed() }
-        val marketDates = commonDates(histories.values)
+        // DB의 일봉은 원주가라서 권리락이나 액면분할이 급락처럼 보인다. 판단에는 한투 수정주가를 새로 받아 쓰고 저장하지 않는다.
+        val histories = codes.associateWith { market.adjustedBars(it, baseDate) }
+        val marketDates = commonDates(histories.values.filterNotNull())
         val results = codes.associateWith { code ->
-            val result = evaluate(code, histories.getValue(code), marketDates, baseDate, config)
+            val result = evaluate(code, histories[code], marketDates, baseDate, config)
             // 종목 마스터에는 주식만 있다. 직접 산 ETF 등은 추이만 보고 새로 사지 않는다.
             if (code !in names && result.decision == Decision.BUY) {
                 result.copy(decision = Decision.NONE, reason = "ETF 등 주식이 아닌 종목은 자동으로 사지 않습니다. ${result.reason}")
@@ -120,36 +118,21 @@ class SignalService(
         brokerOrders.findAllByAccountIdAndOrderDateBetweenOrderByOrderDateDescOrderTimeDesc(accountId, today.minusDays(MY_TRADE_DAYS), today)
             .forEach { result.putIfAbsent(it.stockCode, it.stockName) }
         TradeMode.entries.forEach { mode ->
-            Ledger(orders.findAllByAccountIdAndModeOrderByIdAsc(accountId, mode), today).positions.values.forEach { result.putIfAbsent(it.stockCode, it.stockName) }
+            ledgers.load(accountId, mode, today).positions.values.forEach { result.putIfAbsent(it.stockCode, it.stockName) }
         }
         return result
     }
 
     /** 절반 넘는 종목에 시세가 있는 날. 한 종목만 빠진 날을 찾는 기준이다. */
-    private fun commonDates(histories: Collection<List<StockDaily>>): List<LocalDate> {
-        val counts = histories.flatMap { rows -> rows.map { it.baseDate } }.groupingBy { it }.eachCount()
+    private fun commonDates(histories: Collection<List<Bar>>): List<LocalDate> {
+        val counts = histories.flatMap { rows -> rows.map { it.date } }.groupingBy { it }.eachCount()
         val most = counts.values.maxOrNull() ?: 0
         return counts.filterValues { it * 2 > most }.keys.sorted()
     }
 
-    private fun evaluate(code: String, rows: List<StockDaily>, marketDates: List<LocalDate>, baseDate: LocalDate, config: SignalConfig): SignalResult {
-        val collected = rows.map { Bar(it.baseDate, it.closePrice.toDouble(), it.volume ?: 0) }
-        val problem = when {
-            rows.any(::savedBeforeClose) -> "장이 끝나기 전에 수집된 시세가 있음"
-            else -> dataProblem(collected, marketDates, baseDate, config)
-        } ?: return SignalRule.evaluate(collected, config)
-
-        // 수집된 시세를 믿을 수 없으면 한투에서 수정주가를 새로 받아 이번 판단에만 쓴다.
-        val fresh = market.adjustedBars(code, baseDate)
-            ?: return SignalRule.excluded("$problem. 한투에서 다시 받지 못했습니다.")
-        dataProblem(fresh, emptyList(), baseDate, config)?.let { return SignalRule.excluded(it) }
-        return SignalRule.evaluate(fresh, config)
-    }
-
-    /** 장중에 수집한 뒤 다시 받지 않은 일봉은 종가가 아니다. */
-    private fun savedBeforeClose(row: StockDaily): Boolean {
-        val created = row.createdAt ?: return false
-        return created.isBefore(row.baseDate.atTime(BAR_COMPLETE_AT))
+    private fun evaluate(code: String, bars: List<Bar>?, marketDates: List<LocalDate>, baseDate: LocalDate, config: SignalConfig): SignalResult {
+        if (bars == null) return SignalRule.excluded("한투에서 $code 수정주가를 받지 못했습니다.")
+        return dataProblem(bars, marketDates, baseDate, config)?.let(SignalRule::excluded) ?: SignalRule.evaluate(bars, config)
     }
 
     private fun dataProblem(bars: List<Bar>, marketDates: List<LocalDate>, baseDate: LocalDate, config: SignalConfig): String? {
@@ -161,9 +144,11 @@ class SignalService(
             last.volume <= 0 -> "기준일에 거래가 없음 (거래정지 등)"
             bars.size < config.requiredBars -> "시세가 ${bars.size}일치뿐임 (${config.requiredBars}일 필요)"
             marketDates.any { it > from && it !in dates } -> "중간에 빠진 날이 있음"
+            // 거래정지 동안의 같은 가격이 평균과 RSI를 왜곡한다.
+            bars.any { it.volume <= 0 } -> "계산 기간에 거래가 없는 날이 있음 (거래정지 등, 마지막 ${bars.last { it.volume <= 0 }.date})"
             bars.any { it.close <= 0 } -> "종가가 올바르지 않은 날이 있음"
-            // 하루 가격제한폭은 30%다. 그보다 크게 변했으면 액면분할 등으로 과거 가격이 맞지 않는 것이다.
-            bars.zipWithNext().any { (a, b) -> abs(b.close / a.close - 1) > MAX_DAILY_CHANGE } -> "하루 가격제한폭을 넘는 변화가 있음 (액면분할, 신규 상장 등)"
+            // 하루 가격제한폭은 30%다. 수정주가인데도 그보다 크게 변했으면 믿을 수 없다.
+            bars.zipWithNext().any { (a, b) -> abs(b.close / a.close - 1) > MAX_DAILY_CHANGE } -> "하루 가격제한폭을 넘는 변화가 있음 (신규 상장, 정리매매 등)"
             else -> null
         }
     }
@@ -215,7 +200,6 @@ class SignalService(
 
     companion object {
         const val TOP_COUNT = 50
-        private const val HISTORY_BARS = 100
         private const val MY_TRADE_DAYS = 30L
         private const val MIN_COLLECTED_RATIO = 0.8
         private const val MAX_DAILY_CHANGE = 0.31

@@ -380,14 +380,17 @@ class TradeFlowTest : TradeTestBase() {
     @Autowired lateinit var jdbc: org.springframework.jdbc.core.JdbcTemplate
 
     @Test
-    fun `빠진 날이 있으면 한투에서 다시 받고, 못 받으면 제외한다`() {
+    fun `수정주가에 빠진 날이 있거나 받지 못하면 제외한다`() {
         goldenSignal()
         // 상위 종목이 셋 이상이어야 공통 거래일을 정할 수 있다
         repeat(3) { fixture.stock("80000$it", "종목$it", TradeFixture.flat(), 1_000) }
         val days = TradeFixture.tradingDays(60)
-        jdbc.update("delete from stock_daily where stock_code = ? and base_date = ?", GOLD, days[40])
+        fake.adjustedBars[GOLD] = days.zip(TradeFixture.golden()).filter { it.first != days[40] }
         signalService.analyze(accountId)
         fun gold() = signals.findAll().single { it.stockCode == GOLD }
+        assertEquals(Decision.EXCLUDED, gold().decision)
+        fake.adjustedBars.remove(GOLD)
+        signalService.analyze(accountId)
         assertEquals(Decision.EXCLUDED, gold().decision)
         fake.adjustedBars[GOLD] = days.zip(TradeFixture.golden())
         signalService.analyze(accountId)
@@ -425,7 +428,9 @@ class TradeFlowTest : TradeTestBase() {
             assertEquals(200, status, "$method $path 본인: $answer")
         }
         val order = "$base/orders/${order().id}"
-        listOf("$order/cancel", "$order/not-placed").forEach { assertEquals(404, call("POST", it, other).first) }
+        listOf("$order/cancel", "$order/not-placed", "$base/positions/$GOLD/release").forEach { assertEquals(404, call("POST", it, other).first) }
+        assertEquals(404, call("POST", "$order/link", other, mapOf("orderNo" to "1")).first)
+        assertEquals(404, call("GET", "$order/candidates", other).first)
         assertTrue(settings.findById(accountId).get().stopped)
     }
 
