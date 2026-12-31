@@ -53,7 +53,7 @@ compose_raw() {
 compose() { compose_raw "$@" >>"$log" 2>&1; }
 candidate_compose() { compose "$release/docker-compose.yml" candidate "$@"; }
 
-# compose는 따옴표 없는 $와 # 뒤를 조용히 바꾸거나 자른다. 값은 보여주지 않고 줄 번호만 알려준다.
+# compose는 따옴표 없는 $와 # 뒤, 큰따옴표 안의 역슬래시를 조용히 바꾸거나 자른다. 값은 보여주지 않고 줄 번호만 알려준다.
 check_env_file() {
   local lines
   lines=$(awk '
@@ -64,11 +64,19 @@ check_env_file() {
       sub(/^[^=]*=[ \t]*/, "")
       first = substr($0, 1, 1)
       if (first == "\047") ok = /^\047([^\047\\]|\\.)*\047[ \t]*(#.*)?$/
-      else if (first == "\"") ok = /^"([^"\\$]|\\[^$])*"[ \t]*(#.*)?$/
+      else if (first == "\"") ok = /^"[^"\\$]*"[ \t]*(#.*)?$/
       else ok = !/[$]/ && !/[ \t]#/
       if (!ok) print NR
     }' "$home/.env" | paste -sd, -)
-  [ -z "$lines" ] || fail ".env의 ${lines}번째 줄을 고쳐야 합니다. 값에 \$나 #이 있으면 작은따옴표로 감싸고, 따옴표를 닫고, 설명은 다른 줄에 적으세요."
+  [ -z "$lines" ] || fail ".env의 ${lines}번째 줄을 고쳐야 합니다. 값에 \$, #, 역슬래시(\\)가 있으면 작은따옴표로 감싸고, 따옴표를 닫고, 설명은 다른 줄에 적으세요."
+}
+
+# 빌드 증명(provenance)에는 빌드 시각이 들어가, 신형(containerd) 이미지 저장소에서는 같은 커밋도 빌드할 때마다 이미지 번호가 바뀐다.
+# 그러면 finish가 같은 버전인 줄 모르고 previous를 덮어쓰므로 끈다. 이 옵션이 없는 예전 docker는 증명도 붙이지 않으므로 그냥 빌드한다.
+build_candidate() {
+  local build=(docker build)
+  case "$(docker build --help 2>&1)" in *--provenance*) build+=(--provenance=false) ;; esac
+  "${build[@]}" --label "ats.app=$IMAGE" -t "$IMAGE:candidate" "$release"
 }
 
 # check_compose <compose 파일>: 돌고 있는 버전을 건드리기 전에 compose 설정과 .env를 해석해 본다.
@@ -286,7 +294,7 @@ deploy)
   prepare deploy
   # 여기부터 replace_with 전까지는 돌고 있는 버전을 건드리지 않는다.
   check_compose "$release/docker-compose.yml"
-  docker build --label "ats.app=$IMAGE" -t "$IMAGE:candidate" "$release"
+  build_candidate
   check_config || fail "새 이미지의 설정 검사를 통과하지 못했습니다."
   replace_with "$release/docker-compose.yml" "$HEALTH_CODE"
   finish

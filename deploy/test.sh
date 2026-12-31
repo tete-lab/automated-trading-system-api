@@ -18,15 +18,27 @@ cat >"$root/bin/docker" <<'FAKE'
 # 비밀값이 섞일 수 있는 출력에는 모두 FAKESECRET을 넣는다.
 set -euo pipefail
 cd "$STATE"
+if [ "$*" = "build --help" ]; then # buildx가 없는 예전 docker에는 --provenance가 없다
+  if [ ! -f old-builder ]; then echo "      --provenance string   Shorthand"; fi
+  exit
+fi
 echo "$*" >>calls
 resolve() { if [ -f "images/$1" ]; then echo "$1"; else cat "tags/$1" 2>/dev/null; fi; }
 tagged() { grep -qx "$1" tags/* 2>/dev/null; }
 case "$1" in
 build)
   dir=${!#}
+  provenance=on
+  case " $* " in *" --provenance=false "*) provenance=off ;; esac
+  if [ -f old-builder ]; then
+    if [ "$provenance" = off ]; then echo "unknown flag: --provenance" >&2; exit 125; fi
+    provenance=off
+  fi
   while [ "$1" != -t ]; do shift; done
   if [ -f "$dir/BROKEN_BUILD" ]; then echo "build failed" >&2; exit 1; fi
   id=sha-$(cat "$dir/VERSION")
+  # 신형 이미지 저장소에서는 빌드 증명이 붙으면 같은 소스도 빌드할 때마다 번호가 바뀐다.
+  if [ "$provenance" = on ] && [ -f "images/$id" ]; then id=$id-rebuilt-$(wc -l <calls | tr -d ' '); fi
   if [ -f "$dir/BEHAVIOR" ]; then cp "$dir/BEHAVIOR" "images/$id"; else echo ok >"images/$id"; fi
   if grep -q 'ats.encrypted-keys' "$dir/Dockerfile"; then touch "images/$id.label"; fi
   (cd "$dir" && find . -type f | sort) >"images/$id.files"
@@ -196,6 +208,13 @@ test_cycle() {
   rollback || die "되돌리기 실패"; running v1
 }
 
+test_old_builder() {
+  check "--provenance를 모르는 예전 docker에서도 배포되고, 같은 버전을 다시 배포해도 되돌릴 버전은 그대로"
+  new_server old-builder; touch "$STATE/old-builder"
+  upload v1; deploy v1 || die "배포 실패"; upload v2; deploy v2 || die "배포 실패"; running v2; previous_is v1
+  deploy v2 || die "배포 실패"; running v2; no_leftovers; previous_is v1
+}
+
 test_first_bad() {
   check "첫 배포가 기동에 실패해도 예전 버전으로 복구된다"
   new_server first-bad; upload v1 crash; must_fail deploy v1
@@ -225,7 +244,16 @@ test_secret_dollar() {
   bad_env hash 'EXTRA=abc #FAKESECRET'
   new_server env-ok; upload v1
   printf '%s\n' '# 설명 $x' '' "A='a\$b #c'" 'B="a #b"  # 설명' 'C=a#b' "export D='x'" 'E=' >>"$home/.env"
+  printf '%s\n' "F='a\\b\\nc'" 'G=a\b' >>"$home/.env"
   deploy v1 || die "올바른 .env를 거절했습니다"
+}
+test_secret_backslash() {
+  check "비밀값 5: 큰따옴표 안의 역슬래시는 값이 바뀔 수 있으므로 배포하지 않고, 그 줄을 로그에 찍지 않는다"
+  bad_env backslash 'EXTRA="abc\nFAKESECRET"'
+  says '역슬래시'
+  bad_env backslash-double 'EXTRA="abc\\FAKESECRET"'
+  bad_env backslash-quote 'EXTRA="abc\"FAKESECRET"'
+  bad_env backslash-end 'EXTRA="FAKESECRET\\"'
 }
 test_secret_quote() {
   check "비밀값 2: 닫는 따옴표가 없으면 교체 전에 멈추고, 그 줄을 로그에 찍지 않는다"
