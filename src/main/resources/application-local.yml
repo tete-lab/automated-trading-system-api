@@ -11,6 +11,9 @@ spring:
 ats:
   scheduler:
     enabled: false # 로컬에서 실제 수집과 메일 발송이 돌지 않게 한다
+  autotrade:
+    enabled: false      # 자동 분석과 주문 실행
+    live-enabled: false # 실거래 주문. 로컬에서는 켜지 않는다
   swagger:
     public: true
 

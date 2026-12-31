@@ -1,5 +1,6 @@
 package com.ats.server.domain.token.entity
 
+import com.ats.server.global.crypto.EncryptedStringConverter
 import jakarta.persistence.*
 import org.hibernate.annotations.CreationTimestamp
 import org.hibernate.annotations.UpdateTimestamp
@@ -12,7 +13,9 @@ class Token(
     @Column(name = "token_id")
     val id: Long? = null,
 
-    @Column(name = "token", length = 1000, nullable = false) // 토큰 길이가 길 수 있어 넉넉히 잡음
+    // DB에는 암호화해 저장한다. 예전 평문도 그대로 읽힌다.
+    @Convert(converter = EncryptedStringConverter::class)
+    @Column(name = "token", length = 2000, nullable = false)
     var token: String,
 
     @Column(name = "token_type", length = 200, nullable = false)
@@ -25,7 +28,11 @@ class Token(
     val apiName: String? = null,
 
     @Column(name = "member_id", length = 50)
-    val memberId: String? = null // null이면 시스템(배치용) 토큰
+    val memberId: String? = null, // null이면 시스템(배치용) 토큰
+
+    /** 회원 토큰은 계좌마다 따로 둔다. 시스템 토큰이면 null. */
+    @Column(name = "account_id")
+    val accountId: Long? = null
 ) {
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)

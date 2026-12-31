@@ -1,5 +1,6 @@
 package com.ats.server.domain.token.service
 
+import com.ats.server.domain.account.entity.MemberAccount
 import com.ats.server.domain.account.repository.MemberAccountRepository
 import com.ats.server.domain.sysconfig.service.SysConfigService
 import com.ats.server.domain.token.dto.TokenFindReq
@@ -40,7 +41,8 @@ class TokenService(
     private val kiwoomClient: KiwoomClient,
     private val objectMapper: ObjectMapper,
     @Value("\${api.main-api.is-mock:false}") private val isMock: Boolean,
-    private val kisClient: KisClient
+    private val kisClient: KisClient,
+    private val accountTokens: AccountTokenService
 ) {
 
     private val log = LoggerFactory.getLogger(javaClass)
@@ -52,11 +54,9 @@ class TokenService(
         val memberId = req.memberId?.takeUnless { it.isBlank() || it == "string" }
         val broker = Broker.from(req.apiName)
 
-        val lastToken = if (memberId == null) {
-            tokenRepository.findFirstByApiNameAndMemberIdIsNullOrderByCreatedAtDesc(broker.name)
-        } else {
-            tokenRepository.findFirstByApiNameAndMemberIdOrderByCreatedAtDesc(broker.name, memberId)
-        }
+        if (memberId != null) return accountTokens.get(memberAccount(memberId, broker).memberAccountId!!)
+
+        val lastToken = tokenRepository.findFirstByApiNameAndMemberIdIsNullOrderByCreatedAtDesc(broker.name)
 
         if (lastToken != null) {
             if (lastToken.expiredDt.isAfter(LocalDateTime.now().plusHours(1))) {
@@ -67,11 +67,11 @@ class TokenService(
             if (broker == Broker.KIWOOM) revokeToken(lastToken) else tokenRepository.delete(lastToken)
         }
 
-        return issueNewToken(memberId, broker)
+        return issueNewToken(broker)
     }
 
-    private fun issueNewToken(memberId: String?, broker: Broker): TokenRes {
-        val keys = getAppKeys(memberId, broker)
+    private fun issueNewToken(broker: Broker): TokenRes {
+        val keys = systemKeys(broker)
 
         // 증권사마다 응답 필드 이름과 날짜 형식이 다르다.
         val token = when (broker) {
@@ -81,8 +81,7 @@ class TokenService(
                     token = node.path("token").asText(),
                     tokenType = "Bearer",
                     expiredDt = parseExpiry(node.path("expires_dt").asText(), KIWOOM_DATE, broker),
-                    apiName = broker.name,
-                    memberId = memberId
+                    apiName = broker.name
                 )
             }
             Broker.KIS -> {
@@ -91,8 +90,7 @@ class TokenService(
                     token = node.path("access_token").asText(),
                     tokenType = node.path("token_type").asText("Bearer"),
                     expiredDt = parseExpiry(node.path("access_token_token_expired").asText(), KIS_DATE, broker),
-                    apiName = broker.name,
-                    memberId = memberId
+                    apiName = broker.name
                 )
             }
         }
@@ -106,11 +104,11 @@ class TokenService(
         return LocalDateTime.parse(value, format)
     }
 
-    /** 토큰을 발급한 증권사에 폐기를 요청하고 DB에서 지운다. */
+    /** 시스템 토큰을 발급한 증권사에 폐기를 요청하고 DB에서 지운다. 계좌 토큰은 AccountTokenService가 다룬다. */
     fun revokeToken(tokenEntity: Token) {
         try {
             val broker = Broker.from(tokenEntity.apiName)
-            val keys = getAppKeys(tokenEntity.memberId, broker)
+            val keys = systemKeys(broker)
             when (broker) {
                 Broker.KIWOOM -> kiwoomClient.revokeToken(keys.appKey, keys.secretKey, tokenEntity.token)
                 Broker.KIS -> kisClient.revokeToken(keys.appKey, keys.secretKey, tokenEntity.token)
@@ -125,7 +123,7 @@ class TokenService(
     fun getAppKeys(memberId: String?, apiName: String?): AppKeys = getAppKeys(memberId, Broker.from(apiName))
 
     private fun getAppKeys(memberId: String?, broker: Broker): AppKeys =
-        if (memberId == null) systemKeys(broker) else memberKeys(memberId, broker)
+        if (memberId == null) systemKeys(broker) else memberAccount(memberId, broker).let { AppKeys(it.apiKey!!, it.secretKey!!) }
 
     private fun systemKeys(broker: Broker): AppKeys {
         val prefix = "${if (isMock) "MOCK" else "MAIN"}_${broker.name}"
@@ -135,15 +133,15 @@ class TokenService(
         )
     }
 
-    private fun memberKeys(memberId: String, broker: Broker): AppKeys {
+    private fun memberAccount(memberId: String, broker: Broker): MemberAccount {
         // 회원 계좌에는 키움 키만 등록한다. 시세용 한투 키는 시스템 설정에 있다.
         if (broker != Broker.KIWOOM) throw BadRequestException("회원 계좌 키는 키움만 지원합니다.")
         val id = memberId.toLongOrNull() ?: throw BadRequestException("회원 번호가 올바르지 않습니다.")
         val accounts = memberAccountRepository.findAllByMemberMemberId(id)
             .filter { it.isActive == "Y" && !it.apiKey.isNullOrBlank() && !it.secretKey.isNullOrBlank() }
         if (accounts.isEmpty()) throw BadRequestException("API 키가 등록된 활성 계좌가 없습니다.")
-        if (accounts.size > 1) throw BadRequestException("API 키가 등록된 활성 계좌가 여러 개입니다. 하나만 활성으로 두세요.")
-        return AppKeys(accounts.single().apiKey!!, accounts.single().secretKey!!)
+        if (accounts.size > 1) throw BadRequestException("API 키가 등록된 활성 계좌가 여러 개입니다. 계좌를 하나만 활성으로 두세요.")
+        return accounts.single()
     }
 
     companion object {

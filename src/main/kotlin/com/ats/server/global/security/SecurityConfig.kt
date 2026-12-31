@@ -38,7 +38,7 @@ class SecurityConfig(
                     it.requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**").permitAll()
                 }
                 // 본인 정보와 본인 계좌: 로그인만 하면 된다. (남의 것은 서비스에서 막는다)
-                it.requestMatchers("/api/v1/auth/**", "/api/v1/accounts/**").authenticated()
+                it.requestMatchers("/api/v1/auth/**", "/api/v1/accounts/**", "/api/v1/trade/**").authenticated()
                 it.requestMatchers(HttpMethod.GET, "/api/v1/members/*").authenticated()
                 // 시세와 종목 조회
                 it.requestMatchers(

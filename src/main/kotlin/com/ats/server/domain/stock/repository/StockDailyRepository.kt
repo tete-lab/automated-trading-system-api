@@ -19,6 +19,11 @@ interface StockDailyRepository : JpaRepository<StockDaily, Long> {
     @Query("SELECT MAX(s.baseDate) FROM StockDaily s")
     fun findLatestBaseDate(): LocalDate?
 
+    @Query("SELECT MAX(s.baseDate) FROM StockDaily s WHERE s.baseDate < :date")
+    fun findLatestBaseDateBefore(@Param("date") date: LocalDate): LocalDate?
+
+    fun countByBaseDate(baseDate: LocalDate): Long
+
     // 차트용 기간 조회 (예: 2026-01-01 ~ 2026-01-31 데이터)
     fun findAllByStockCodeAndBaseDateBetweenOrderByBaseDateAsc(
         stockCode: String,

@@ -63,7 +63,7 @@ dependencies {
 	testImplementation("org.springframework.boot:spring-boot-starter-test")
 	testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
 	testImplementation("org.springframework.security:spring-security-test")
-	testRuntimeOnly("com.h2database:h2") // 테스트와 로컬 확인용. 운영 jar에는 들어가지 않는다.
+	testImplementation("com.h2database:h2") // 테스트와 로컬 확인용. 운영 jar에는 들어가지 않는다.
 	testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     implementation(kotlin("stdlib"))
 }

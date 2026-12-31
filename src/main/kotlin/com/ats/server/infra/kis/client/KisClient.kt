@@ -1,6 +1,7 @@
 package com.ats.server.infra.kis.client
 
 import com.ats.server.domain.apilog.entity.ApiLog
+import com.ats.server.domain.token.service.AppKeys
 import com.ats.server.domain.apilog.repository.ApiLogRepository
 import com.ats.server.domain.token.dto.TokenRes
 import com.ats.server.infra.kis.dto.KisApiResult
@@ -277,5 +278,31 @@ class KisClient(
         }
 
         return callKisApi(uri, HttpMethod.GET, HttpEntity(null, headers), "투자자매매동향요청")
+    }
+
+    /** [주식현재가 시세] FHKST01010100. 현재가, 거래정지와 투자위험 여부 */
+    fun fetchCurrentPrice(token: String, keys: AppKeys, stockCode: String): KisApiResult =
+        quotation("inquire-price", "FHKST01010100", token, keys, mapOf("FID_COND_MRKT_DIV_CODE" to "J", "FID_INPUT_ISCD" to stockCode))
+
+    /** [주식현재가 호가/예상체결] FHKST01010200. 시세가 언제 것인지(aspr_acpt_hour) 확인할 때 쓴다. */
+    fun fetchAskingPrice(token: String, keys: AppKeys, stockCode: String): KisApiResult =
+        quotation("inquire-asking-price-exp-ccn", "FHKST01010200", token, keys, mapOf("FID_COND_MRKT_DIV_CODE" to "J", "FID_INPUT_ISCD" to stockCode))
+
+    /** [국내휴장일조회] CTCA0903R. 한투가 하루 한 번만 부르기를 권하고, 모의투자 서버에는 없다. */
+    fun fetchHolidays(token: String, keys: AppKeys, baseDate: String): KisApiResult =
+        quotation("chk-holiday", "CTCA0903R", token, keys, mapOf("BASS_DT" to baseDate, "CTX_AREA_FK" to "", "CTX_AREA_NK" to ""))
+
+    private fun quotation(path: String, trId: String, token: String, keys: AppKeys, params: Map<String, String>): KisApiResult {
+        val uri = UriComponentsBuilder.fromUriString("$targetUrl/uapi/domestic-stock/v1/quotations/$path")
+        params.forEach { (name, value) -> uri.queryParam(name, value) }
+        val headers = HttpHeaders().apply {
+            contentType = MediaType.APPLICATION_JSON
+            setBearerAuth(token)
+            set("appkey", keys.appKey)
+            set("appsecret", keys.secretKey)
+            set("tr_id", trId)
+            set("custtype", "P")
+        }
+        return callKisApi(uri.build().toUriString(), HttpMethod.GET, HttpEntity(null, headers), path)
     }
 }

@@ -30,8 +30,9 @@ class KiwoomClient(
     // isMock에 따라 URL 분기 처리
     private val targetUrl = if (isMock) mockUrl else baseUrl
 
-    fun issueToken(appKey: String, secretKey: String): KiwoomApiResult {
-        val url = "$targetUrl/oauth2/token"
+    /** virtual: 회원 계좌의 모의투자 여부. 시스템 키는 null로 두면 서버 설정(is-mock)을 따른다. */
+    fun issueToken(appKey: String, secretKey: String, virtual: Boolean? = null): KiwoomApiResult {
+        val url = "${urlFor(virtual)}/oauth2/token"
         val body = mapOf(
             "grant_type" to "client_credentials",
             "appkey" to appKey,
@@ -42,8 +43,8 @@ class KiwoomClient(
         return callKiwoomApi(url, HttpMethod.POST, HttpEntity(body, headers), "접근토큰발급")
     }
 
-    fun revokeToken(appKey: String, secretKey: String, token: String) {
-        val url = "$targetUrl/oauth2/revoke"
+    fun revokeToken(appKey: String, secretKey: String, token: String, virtual: Boolean? = null) {
+        val url = "${urlFor(virtual)}/oauth2/revoke"
         val body = mapOf(
             "appkey" to appKey,
             "secretkey" to secretKey,
@@ -55,6 +56,12 @@ class KiwoomClient(
         }
 
         callKiwoomApi(url, HttpMethod.POST, HttpEntity(body, headers), "접근토큰폐기")
+    }
+
+    private fun urlFor(virtual: Boolean?) = when (virtual) {
+        null -> targetUrl
+        true -> mockUrl
+        false -> baseUrl
     }
 
     private fun callKiwoomApi(
