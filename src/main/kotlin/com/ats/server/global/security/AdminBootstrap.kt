@@ -2,6 +2,7 @@ package com.ats.server.global.security
 
 import com.ats.server.domain.member.entity.Member
 import com.ats.server.domain.member.repository.MemberRepository
+import com.ats.server.global.config.StartupGuard
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.ApplicationArguments
@@ -56,8 +57,8 @@ class AdminBootstrap(
         /** 둘 다 비어 있으면 관리자를 만들지 않으므로 통과한다. */
         fun requireValid(email: String, password: String) {
             if (email.isBlank() && password.isBlank()) return
-            require(email.isNotBlank() && password.length in 10..72) {
-                "첫 관리자를 만들려면 ATS_ADMIN_EMAIL과 10~72자의 ATS_ADMIN_PASSWORD가 모두 필요합니다."
+            require(StartupGuard.isEmail(email.trim()) && password.length in 10..72) {
+                "첫 관리자를 만들려면 이메일 형식의 ATS_ADMIN_EMAIL과 10~72자의 ATS_ADMIN_PASSWORD가 모두 필요합니다."
             }
         }
     }
