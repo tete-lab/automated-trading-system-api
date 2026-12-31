@@ -32,9 +32,7 @@ class AdminBootstrap(
     @Transactional
     override fun run(args: ApplicationArguments) {
         if (email.isBlank() && password.isBlank()) return
-        check(email.isNotBlank() && password.length in 10..72) {
-            "첫 관리자를 만들려면 ATS_ADMIN_EMAIL과 10~72자의 ATS_ADMIN_PASSWORD가 모두 필요합니다."
-        }
+        requireValid(email, password)
         val member = memberRepository.findByEmail(email.trim())
         when {
             member == null -> memberRepository.save(
@@ -52,5 +50,15 @@ class AdminBootstrap(
             }
         }
         log.info("관리자 계정을 준비했습니다.")
+    }
+
+    companion object {
+        /** 둘 다 비어 있으면 관리자를 만들지 않으므로 통과한다. */
+        fun requireValid(email: String, password: String) {
+            if (email.isBlank() && password.isBlank()) return
+            require(email.isNotBlank() && password.length in 10..72) {
+                "첫 관리자를 만들려면 ATS_ADMIN_EMAIL과 10~72자의 ATS_ADMIN_PASSWORD가 모두 필요합니다."
+            }
+        }
     }
 }

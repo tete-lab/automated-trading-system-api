@@ -1,5 +1,6 @@
 package com.ats.server.global.crypto
 
+import com.ats.server.global.error.BadRequestException
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Component
 import java.security.GeneralSecurityException
@@ -36,7 +37,19 @@ class SecretCipher(@Value("\${ats.encryption.key:}") encodedKey: String) {
             return String(cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES))
         } catch (e: GeneralSecurityException) {
             throw IllegalStateException("저장된 키를 풀 수 없습니다. ATS_ENCRYPTION_KEY가 저장할 때와 같은 값인지 확인하세요.", e)
+        } catch (e: IllegalArgumentException) { // base64가 아니거나 길이가 모자란 값
+            throw IllegalStateException("저장된 키의 형식이 깨져 풀 수 없습니다. 키를 다시 등록하세요.", e)
         }
+    }
+
+    /** 사람이 입력한 값에 쓴다. 암호문 표시로 시작하면 암호화된 값으로 잘못 읽히므로 거절한다. */
+    fun encryptInput(input: String): String {
+        requirePlainInput(input)
+        return encrypt(input)
+    }
+
+    fun requirePlainInput(input: String) {
+        if (isEncrypted(input)) throw BadRequestException("키 값은 '$PREFIX'로 시작할 수 없습니다.")
     }
 
     fun isEncrypted(value: String) = value.startsWith(PREFIX)
@@ -47,7 +60,7 @@ class SecretCipher(@Value("\${ats.encryption.key:}") encodedKey: String) {
         private const val IV_BYTES = 12
         private const val TAG_BITS = 128
 
-        private fun decodeKey(encoded: String): ByteArray {
+        fun decodeKey(encoded: String): ByteArray {
             val bytes = runCatching { Base64.getDecoder().decode(encoded.trim()) }.getOrNull()
             require(bytes != null && bytes.size == 32) {
                 "ATS_ENCRYPTION_KEY는 32바이트를 base64로 적은 값이어야 합니다. (만드는 방법: openssl rand -base64 32)"

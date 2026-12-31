@@ -9,6 +9,7 @@ import com.ats.server.domain.member.repository.MemberRepository
 import com.ats.server.domain.token.service.AccountTokenService
 import com.ats.server.domain.token.service.AppKeys
 import com.ats.server.domain.trade.service.TradeAccountCleaner
+import com.ats.server.global.crypto.SecretCipher
 import com.ats.server.global.error.BadRequestException
 import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
@@ -22,7 +23,8 @@ class AccountService(
     private val accountRepository: MemberAccountRepository,
     private val memberRepository: MemberRepository,
     private val accountTokens: AccountTokenService,
-    private val tradeAccounts: TradeAccountCleaner
+    private val tradeAccounts: TradeAccountCleaner,
+    private val cipher: SecretCipher,
 ) {
     @Transactional
     fun createAccount(memberId: Long, req: AccountCreateReq): Long {
@@ -33,8 +35,8 @@ class AccountService(
             member = member,
             accountNum = req.accountNum.trim(),
             accountName = req.accountName?.trim(),
-            apiKey = req.apiKey.blankToNull(),
-            secretKey = req.secretKey.blankToNull(),
+            apiKey = req.apiKey.toKey(),
+            secretKey = req.secretKey.toKey(),
             buyRsi = req.buyRsi,
             sellRsi = req.sellRsi,
             isVirtual = req.isVirtual,
@@ -52,8 +54,8 @@ class AccountService(
         val oldKeys = account.keys()
         val oldVirtual = account.isVirtual
         req.accountName?.let { account.accountName = it.trim() }
-        req.apiKey.blankToNull()?.let { account.apiKey = it }
-        req.secretKey.blankToNull()?.let { account.secretKey = it }
+        req.apiKey.toKey()?.let { account.apiKey = it }
+        req.secretKey.toKey()?.let { account.secretKey = it }
         req.buyRsi?.let { account.buyRsi = it }
         req.sellRsi?.let { account.sellRsi = it }
         req.isVirtual?.let { account.isVirtual = it }
@@ -88,10 +90,6 @@ class AccountService(
     }
 
     // 남의 계좌는 없는 계좌와 똑같이 404로 답한다.
-    private fun findMine(memberId: Long, accountId: Long): MemberAccount =
-        accountRepository.findByMemberAccountIdAndMemberMemberId(accountId, memberId)
-            ?: throw notFound()
-
     private fun notFound() = ResponseStatusException(HttpStatus.NOT_FOUND, "계좌를 찾을 수 없습니다.")
 
     private fun toRes(account: MemberAccount) = AccountRes(
@@ -105,5 +103,5 @@ class AccountService(
         hasApiKey = !account.apiKey.isNullOrBlank() && !account.secretKey.isNullOrBlank()
     )
 
-    private fun String?.blankToNull(): String? = this?.trim()?.ifEmpty { null }
+    private fun String?.toKey(): String? = this?.trim()?.ifEmpty { null }?.also(cipher::requirePlainInput)
 }

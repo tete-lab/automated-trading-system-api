@@ -35,16 +35,15 @@ class SecretMigration(
     override fun run(args: ApplicationArguments) = migrate(mode)
 
     fun migrate(mode: String) {
-        when (mode.trim().lowercase()) {
-            "", "none" -> return
-            "encrypt" -> transaction.executeWithoutResult {
+        when (Mode.parse(mode)) {
+            Mode.NONE -> return
+            Mode.ENCRYPT -> transaction.executeWithoutResult {
                 val passwords = hashPasswords()
-                log.info("평문 정리 완료: 비밀번호 ${passwords}건, API 키 ${convertKeys(cipher::encrypt)}건")
+                log.info("평문 정리 완료: 비밀번호 ${passwords}건, API 키 ${convertKeys(::encryptChecked)}건")
             }
-            "decrypt" -> transaction.executeWithoutResult {
+            Mode.DECRYPT -> transaction.executeWithoutResult {
                 log.warn("API 키 ${convertKeys(cipher::decrypt)}건을 평문으로 되돌렸습니다. (이전 버전 복구용)")
             }
-            else -> error("ATS_DATA_MIGRATION 값은 none, encrypt, decrypt 중 하나여야 합니다.")
         }
     }
 
@@ -63,7 +62,7 @@ class SecretMigration(
             jdbc.query("select member_account_id, $column from member_account where $column is not null") { rs, _ ->
                 rs.getLong(1) to rs.getString(2)
             }.forEach { (id, before) ->
-                val after = convert(before)
+                val after = convertAt("member_account $id 번 $column", before, convert)
                 if (after != before) {
                     requireFits("member_account", column, after)
                     jdbc.update("update member_account set $column = ? where member_account_id = ?", after, id)
@@ -74,13 +73,38 @@ class SecretMigration(
         jdbc.query("select config_code, config_value from sys_config where config_value is not null") { rs, _ ->
             rs.getString(1) to rs.getString(2)
         }.filter { (code, value) -> SysConfigService.isSecret(code) && value.isNotBlank() }.forEach { (code, before) ->
-            val after = convert(before)
+            val after = convertAt("sys_config $code", before, convert)
             if (after != before) {
                 jdbc.update("update sys_config set config_value = ? where config_code = ?", after, code)
                 changed++
             }
         }
         return changed
+    }
+
+    /** 이미 암호화된 값은 그대로 두되, 풀 수 없는 값이면 나중에 decrypt가 막히므로 지금 알린다. */
+    private fun encryptChecked(value: String): String {
+        if (cipher.isEncrypted(value)) cipher.decrypt(value)
+        return cipher.encrypt(value)
+    }
+
+    private fun convertAt(place: String, value: String, convert: (String) -> String): String =
+        try {
+            convert(value)
+        } catch (e: IllegalStateException) {
+            throw IllegalStateException("$place 값을 바꾸지 못해 아무것도 바꾸지 않았습니다. ${e.message}", e)
+        }
+
+    enum class Mode {
+        NONE, ENCRYPT, DECRYPT;
+
+        companion object {
+            fun parse(value: String): Mode {
+                val name = value.trim().ifEmpty { NONE.name }
+                return entries.find { it.name.equals(name, ignoreCase = true) }
+                    ?: error("ATS_DATA_MIGRATION 값은 none, encrypt, decrypt 중 하나여야 합니다.")
+            }
+        }
     }
 
     private fun requireFits(table: String, column: String, value: String) {

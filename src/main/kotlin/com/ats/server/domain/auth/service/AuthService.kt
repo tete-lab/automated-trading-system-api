@@ -26,16 +26,18 @@ class AuthService(
 
     @Transactional
     fun login(req: LoginReq): LoginRes {
-        if (attemptLimiter.isBlocked(req.email)) {
+        val member = memberRepository.findByEmail(req.email.trim())
+        // DB는 대소문자나 악센트가 다른 이메일도 같은 회원으로 찾는다. 글자를 바꿔 제한을 피하지 못하게 회원 번호로 센다.
+        val attemptKey = member?.let { "member:${it.memberId}" } ?: "email:${req.email.trim().lowercase()}"
+        if (attemptLimiter.isBlocked(attemptKey)) {
             throw ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "로그인을 여러 번 실패했습니다. 5분 뒤에 다시 시도하세요.")
         }
-        val member = memberRepository.findByEmail(req.email.trim())
         if (!matches(req.password, member?.password)) {
-            attemptLimiter.recordFailure(req.email)
+            attemptLimiter.recordFailure(attemptKey)
             throw ResponseStatusException(HttpStatus.UNAUTHORIZED, "이메일 또는 비밀번호가 맞지 않습니다.")
         }
         member!!
-        attemptLimiter.reset(req.email)
+        attemptLimiter.reset(attemptKey)
         // 예전 평문 비밀번호는 로그인에 성공했을 때 해시로 바꾼다.
         if (!isPasswordHash(member.password)) member.password = passwordEncoder.encode(req.password)
         member.loginFailCount = 0

@@ -78,7 +78,7 @@ class SysConfigService(
     }
 
     private fun toStored(code: String, value: String?): String? =
-        if (isSecret(code) && !value.isNullOrBlank()) cipher.encrypt(value.trim()) else value
+        if (isSecret(code) && !value.isNullOrBlank()) cipher.encryptInput(value.trim()) else value
 
     private fun toRes(entity: SysConfig): SysConfigRes {
         val secret = isSecret(entity.configCode)

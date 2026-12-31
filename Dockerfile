@@ -20,6 +20,9 @@ FROM eclipse-temurin:21-jre
 
 WORKDIR /app
 
+# 암호화된 증권사 키를 읽을 수 있는 버전이라는 표시. 되돌릴 때 deploy/app.sh가 확인한다.
+LABEL ats.encrypted-keys="v1"
+
 # 빌드 결과물 복사
 # (참고: build.gradle.kts에 jar { enabled = false } 설정을 추가했다면 *-SNAPSHOT.jar만 복사됩니다)
 COPY --from=builder /app/build/libs/*-SNAPSHOT.jar app.jar

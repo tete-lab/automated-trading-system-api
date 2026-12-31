@@ -13,7 +13,7 @@ import kotlin.test.assertTrue
 
 class StartupGuardTest {
     private val remote = "jdbc:mysql://db.example.com:3306/ats"
-    private val secrets = mapOf("jwt.secret" to "x", "ats.encryption.key" to "x")
+    private val secrets = mapOf("jwt.secret" to "j".repeat(32), "ats.encryption.key" to "A".repeat(43) + "=")
     private val mail = mapOf("mail.username" to "x", "mail.password" to "x", "mail.recipients" to "x")
 
     private fun start(profile: String?, values: Map<String, String>): MockEnvironment {
@@ -55,6 +55,17 @@ class StartupGuardTest {
         val error = assertThrows<IllegalStateException> { start("prd", mapOf("spring.datasource.url" to remote)) }
         listOf("JWT_SECRET", "ATS_ENCRYPTION_KEY", "MAIL_USERNAME", "MAIL_PASSWORD", "MAIL_RECIPIENTS")
             .forEach { assertTrue(error.message!!.contains(it), it) }
+    }
+
+    @Test
+    fun `환경변수 형식이 틀리면 모두 모아 알려주고, 값은 보여주지 않는다`() {
+        val wrong = mapOf(
+            "jwt.secret" to "short-jwt", "ats.encryption.key" to "not-base64!", "ats.admin.email" to "a@test.dev",
+            "ats.admin.password" to "short-pw", "ats.data.migration" to "encrpyt",
+        )
+        val message = assertThrows<IllegalStateException> { start("prd", mail + wrong) }.message!!
+        listOf("JWT_SECRET", "ATS_ENCRYPTION_KEY", "ATS_ADMIN_PASSWORD", "ATS_DATA_MIGRATION").forEach { assertTrue(message.contains(it), it) }
+        wrong.values.forEach { assertFalse(message.contains(it)) }
     }
 
     @Test
