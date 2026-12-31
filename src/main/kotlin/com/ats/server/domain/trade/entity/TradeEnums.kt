@@ -30,9 +30,15 @@ enum class OrderStatus {
     EXPIRED,   // 장이 끝나 남은 수량이 사라짐
     REJECTED,  // 증권사가 거부
     THROTTLED, // 증권사가 요청이 많다며 받지 않은 것이 확실함. 매도는 다음 실행에서 다시 시도한다
+    UNPLACED,  // 토큰 거부나 연결 실패로 매도가 접수되지 않은 것이 확실함. 매도는 다음 실행에서 다시 시도한다
     NOT_SENT,  // 보내지 않았거나 연결되지 않은 것이 확실함
     UNKNOWN;   // 접수 여부를 모름. 다시 보내지 않고 조회로 맞춘다
 
     /** 앞으로 체결될 수 있어 한도와 중복 검사에서 살아 있는 주문으로 본다. */
     val open: Boolean get() = this == SENDING || this == ACCEPTED || this == PARTIAL || this == UNKNOWN
+
+    companion object {
+        /** 접수되지 않은 것이 확실해 매도를 다시 내도 두 번 팔리지 않는 상태 */
+        val RETRYABLE = setOf(THROTTLED, UNPLACED)
+    }
 }

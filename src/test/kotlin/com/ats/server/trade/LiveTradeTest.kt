@@ -71,6 +71,21 @@ class LiveTradeTest : TradeTestBase() {
     }
 
     @Test
+    fun `P2-4 정지를 푸는 동안 다시 누른 정지는 사라지지 않는다`() {
+        goldenSignal(TradeMode.LIVE)
+        val token = login()
+        assertEquals(200, call("POST", "$base/stop", token).first)
+        // 앱 키의 계좌번호를 확인하는 사이에 다시 정지한다
+        fake.before["ka00001"] = { fake.before.clear(); assertEquals(200, call("POST", "$base/stop", token).first) }
+        assertEquals(400, call("POST", "$base/resume", token, mapOf("confirmAccountNum" to "5000-0001")).first)
+        assertTrue(settings.findById(accountId).get().stopped)
+        assertNull(settings.findById(accountId).get().liveConfirmedAt)
+        executor.run(accountId)
+        assertEquals(0, fake.orderCalls().size)
+        assertEquals(200, call("POST", "$base/resume", token, mapOf("confirmAccountNum" to "5000-0001")).first)
+    }
+
+    @Test
     fun `실거래 계좌로는 모의투자 모드를 켤 수 없다`() {
         assertEquals(400, call("POST", "$base/mode", login(), mapOf("mode" to "MOCK")).first)
     }

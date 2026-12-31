@@ -4,6 +4,8 @@ import com.ats.server.AutomatedTradingSystemApiApplication
 import com.ats.server.domain.account.repository.MemberAccountRepository
 import com.ats.server.domain.stock.service.TechnicalIndicators
 import com.ats.server.domain.trade.entity.*
+import com.ats.server.global.config.TradeSchemaCheck
+import com.ats.server.infra.kiwoom.client.KiwoomTradeClient
 import com.ats.server.support.FakeBrokers.OrderBehavior
 import com.ats.server.support.TradeFixture
 import com.ats.server.support.TradeFixture.Companion.BASE_DATE
@@ -12,7 +14,9 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.SpringApplication
+import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.test.util.ReflectionTestUtils
 import java.math.BigDecimal
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -23,6 +27,8 @@ import kotlin.test.assertTrue
 /** 독립 검토에서 나온 위험한 상황이 다시 생기지 않는지 확인한다. */
 class TradeSafetyTest : TradeTestBase() {
     @Autowired lateinit var jdbc: JdbcTemplate
+    @Autowired lateinit var schema: TradeSchemaCheck
+    @Autowired lateinit var kiwoom: KiwoomTradeClient
     @Autowired lateinit var accountRepository: MemberAccountRepository
     private val base get() = "/api/v1/trade/accounts/$accountId"
     private fun gold() = signals.findAll().single { it.stockCode == GOLD }
@@ -376,5 +382,145 @@ class TradeSafetyTest : TradeTestBase() {
         bought(GOLD, 3, 1_000, BASE_DATE, TradeMode.DRY_RUN)
         mode(TradeMode.DRY_RUN)
         assertEquals(true, call("GET", base, token).second["holdings"].single()["simulated"].asBoolean())
+    }
+
+    // ---------- 수정분 재검토에서 나온 것 ----------
+
+    @Test
+    fun `재검토 P1 한 키움 주문번호는 같은 날 한 주문에만 저장된다`() {
+        fun order(code: String, date: LocalDate, mode: TradeMode = TradeMode.MOCK) = bought(code, 1, 1_000, date, mode).also { it.brokerOrderNo = "77"; orders.saveAndFlush(it) }
+        order("A", TRADE_DATE)
+        order("B", BASE_DATE) // 번호는 날마다 다시 쓴다
+        order("C", TRADE_DATE, TradeMode.LIVE)
+        bought("D", 1, 1_000, TRADE_DATE); bought("E", 1, 1_000, TRADE_DATE) // 번호가 아직 없는 주문은 여러 개일 수 있다
+        assertThrows<DataIntegrityViolationException> { order("F", TRADE_DATE) }
+    }
+
+    @Test
+    fun `재검토 P1 유일 제약이 없는 DB에서는 기동하지 않는다`() {
+        val columns = "account_id, mode, order_date, broker_order_no"
+        jdbc.execute("alter table trade_order drop constraint uk_trade_order_broker_no")
+        try {
+            assertContains(assertThrows<IllegalStateException> { schema.afterPropertiesSet() }.message!!, "유일 제약 없음")
+        } finally {
+            jdbc.execute("alter table trade_order add constraint uk_trade_order_broker_no unique ($columns)")
+        }
+        schema.afterPropertiesSet()
+    }
+
+    @Test
+    fun `재검토 P2-1 오래 못 본 뒤 두 번째 읽기가 실패해도 확인 불가 판단이 남는다`() {
+        val qty = boughtGold()
+        // 서버가 꺼진 사이 직접 팔고 다시 샀다
+        at(11, 0)
+        fake.manual(GOLD, "매도", qty)
+        fake.manual(GOLD, "매수", qty * 2)
+        at(10, 0, day = 40)
+        market.refreshCalendar()
+        val synced = balances.findById(accountId).get().syncedAt
+        var reads = 0
+        fake.before["kt00001"] = { if (++reads == 2) fake.kiwoomReadFails = true }
+        assertEquals(null, broker.sync(accountId))
+        assertEquals(2, reads)
+        assertEquals(synced, balances.findById(accountId).get().syncedAt, "확인이 끝나지 않았다")
+
+        fake.before.clear(); fake.kiwoomReadFails = false
+        at(10, 1, day = 40)
+        signals.deleteAll()
+        signal(GOLD, Decision.SELL, clock.now.toLocalDate().minusDays(3)) // 7월 20일(월)의 전 거래일
+        executor.run(accountId)
+        assertEquals(0, sells().size, "사용자가 산 주식이다")
+        assertEquals(clock.now, balances.findById(accountId).get().syncedAt)
+    }
+
+    private fun analyzeHalted(closes: List<Long>, halted: IntRange): TradeSignal {
+        fixture.stock(GOLD, "거래정지전자", closes, 1_000_000)
+        fake.zeroVolumeDays[GOLD] = TradeFixture.tradingDays(closes.size).slice(halted).toSet()
+        mode(TradeMode.MOCK)
+        signalService.analyze(accountId)
+        return gold()
+    }
+
+    @Test
+    fun `재검토 P2-2 계산에 쓰지 않는 오래전 거래정지는 매도 신호를 막지 않는다`() {
+        val signal = analyzeHalted(TradeFixture.dead(), 5..9)
+        assertEquals(Decision.SELL, signal.decision, signal.reason)
+    }
+
+    @Test
+    fun `재검토 P2-2 계산 기간에 거래정지나 재개 급락이 걸치면 여전히 판단하지 않는다`() {
+        // 60일 중 마지막 21일을 쓴다. 정지가 끝난 뒤 20일뿐이면 판단하지 않고, 21일이 되면 정지 전후의 값은 쓰지 않는다.
+        val resumed = List(35) { 10_000L } + List(25) { 7_200L - it * 10 }
+        assertEquals(Decision.EXCLUDED, analyzeHalted(resumed, 30..39).decision)
+        prepare()
+        val signal = analyzeHalted(List(39) { 10_000L } + List(21) { 7_200L }, 30..38)
+        assertEquals(Decision.NONE, signal.decision, signal.reason)
+        assertEquals(7_200, signal.longValue!!.toInt(), "정지 전 가격이 평균에 들어가지 않는다")
+        prepare()
+        assertEquals(Decision.EXCLUDED, analyzeHalted(List(59) { 10_000L } + 7_500L, 50..58).decision, "재개한 날의 급락을 과매도로 사지 않는다")
+    }
+
+    /** 첫 매도가 확실히 접수되지 않은 뒤, 고쳐지면 한 번만 판다. */
+    private fun assertRetried(qty: Long, sentBefore: Int) {
+        assertEquals(sentBefore, sells().size)
+        assertEquals(SignalStatus.WAITING, gold().status, gold().statusReason)
+        at(10, 1, day = 1)
+        executor.run(accountId)
+        at(10, 2, day = 1)
+        executor.run(accountId)
+        assertEquals(sentBefore + 1, sells().size)
+        assertEquals(qty, fake.orders.single { it.side == "매도" }.filled)
+    }
+
+    @Test
+    fun `재검토 P2-3 토큰이 거부된 매도는 새 토큰으로 다시 낸다`() {
+        val qty = boughtGold()
+        fake.behavior = OrderBehavior.REJECT_TOKEN
+        sellNextDay()
+        fake.behavior = OrderBehavior.FILL
+        assertRetried(qty, sentBefore = 1)
+        assertEquals(2, sells().map { it.auth }.distinct().size)
+    }
+
+    @Test
+    fun `재검토 P2-3 연결하지 못한 매도는 다시 낸다`() {
+        val qty = boughtGold()
+        val url = ReflectionTestUtils.getField(kiwoom, "mockUrl")
+        // 잔고까지 읽은 뒤 주문할 때 연결이 거부된다
+        fake.before["kt00018"] = { ReflectionTestUtils.setField(kiwoom, "mockUrl", "http://127.0.0.1:9") }
+        try {
+            sellNextDay()
+        } finally {
+            fake.before.clear()
+            ReflectionTestUtils.setField(kiwoom, "mockUrl", url)
+        }
+        assertRetried(qty, sentBefore = 0)
+    }
+
+    @Test
+    fun `재검토 P2-3 계속 거부되면 세 번까지만 낸다`() {
+        boughtGold()
+        fake.behavior = OrderBehavior.REJECT_TOKEN
+        sellNextDay()
+        repeat(5) { at(10, 1 + it, day = 1); executor.run(accountId) }
+        assertEquals(3, sells().size)
+        assertEquals(SignalStatus.ORDERED, gold().status)
+    }
+
+    @Test
+    fun `재검토 P2-3 접수됐을 수 있는 매도는 다시 보내지 않는다`() {
+        val responses = listOf(OrderBehavior.HANG_WITHOUT_ACCEPT, OrderBehavior.ACCEPT_BUT_HANG, OrderBehavior.ACCEPT_BUT_503)
+        for ((i, behavior) in responses.withIndex()) {
+            if (i > 0) prepare()
+            boughtGold()
+            fake.behavior = behavior
+            fake.clockSkewSeconds = -300 // 자동으로 맞춰지지 않게 한다
+            sellNextDay()
+            assertEquals(OrderStatus.UNKNOWN, orders.findAll().last().status, "$behavior")
+            fake.behavior = OrderBehavior.FILL
+            repeat(4) { at(10, 1 + it, day = 1); executor.run(accountId) }
+            assertEquals(1, sells().size, "$behavior")
+            assertEquals(OrderStatus.UNKNOWN, orders.findAll().last().status, "$behavior")
+        }
     }
 }

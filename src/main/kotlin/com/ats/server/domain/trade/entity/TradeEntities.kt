@@ -28,6 +28,9 @@ class TradeSetting(
     var mode: TradeMode = TradeMode.OFF,
     @Column(name = "stopped", nullable = false)
     var stopped: Boolean = false,
+    /** 즉시 정지를 누른 횟수. 정지를 푸는 동안 다시 눌렀는지 알아본다. */
+    @Column(name = "stop_count", nullable = false)
+    var stopCount: Int = 0,
     @Column(name = "live_confirmed_at")
     var liveConfirmedAt: LocalDateTime? = null,
 
@@ -118,7 +121,11 @@ class TradeSignal(
 @Entity
 @Table(
     name = "trade_order",
-    uniqueConstraints = [UniqueConstraint(name = "uk_trade_order_key", columnNames = ["idempotency_key"])],
+    uniqueConstraints = [
+        UniqueConstraint(name = "uk_trade_order_key", columnNames = ["idempotency_key"]),
+        // 키움 주문번호는 날마다 다시 쓰고, 모의투자와 실거래가 따로 매긴다.
+        UniqueConstraint(name = "uk_trade_order_broker_no", columnNames = ["account_id", "mode", "order_date", "broker_order_no"]),
+    ],
     indexes = [Index(name = "idx_trade_order_account", columnList = "account_id, mode, order_date")],
 )
 class TradeOrder(

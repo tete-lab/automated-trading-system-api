@@ -11,15 +11,17 @@ import com.ats.server.domain.trade.entity.TradePositionStop
 import com.ats.server.domain.trade.entity.TradeSetting
 import com.ats.server.domain.trade.entity.TradeSignal
 import jakarta.persistence.EntityManagerFactory
+import jakarta.persistence.Table
 import org.hibernate.engine.spi.SessionFactoryImplementor
 import org.hibernate.persister.entity.AbstractEntityPersister
 import org.springframework.beans.factory.InitializingBean
 import org.springframework.dao.DataAccessException
+import org.springframework.jdbc.core.ConnectionCallback
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Component
 
 /**
- * db/002_autotrade.sql이 만든 테이블과 칸이 모두 있는지 기동할 때 확인한다. 데이터는 읽지 않는다.
+ * db/002_autotrade.sql이 만든 테이블, 칸, 유일 제약이 모두 있는지 기동할 때 확인한다. 데이터는 읽지 않는다.
  * 없으면 서버가 뜨지 않아, 배포 스크립트가 이전 버전으로 자동 복구한다.
  */
 @Component
@@ -41,9 +43,23 @@ class TradeSchemaCheck(private val entityManagerFactory: EntityManagerFactory, p
             jdbc.queryForObject("select 1", Int::class.java)
             false
         }
-        if (readable(columns.joinToString())) return null
+        if (readable(columns.joinToString())) return missingUnique(entity, table.tableName)
         if (!readable("1")) return "${table.tableName} 테이블 없음"
         return "${table.tableName} 테이블에 ${columns.filterNot(::readable).joinToString()} 칸 없음"
+    }
+
+    // 같은 주문이 두 번 저장되는 것을 막는 마지막 장치라서, 이름이 아니라 실제로 묶인 칸을 본다.
+    private fun missingUnique(entity: Class<*>, table: String): String? {
+        val expected = entity.getAnnotation(Table::class.java).uniqueConstraints.map { it.columnNames.toSet() }
+        if (expected.isEmpty()) return null
+        val existing = jdbc.execute(ConnectionCallback { connection ->
+            listOf(table, table.uppercase()).flatMap { name ->
+                connection.metaData.getIndexInfo(connection.catalog, null, name, true, true).use { rows ->
+                    generateSequence { if (rows.next()) rows.getString("INDEX_NAME") to rows.getString("COLUMN_NAME") else null }.toList()
+                }
+            }
+        })!!.filter { it.first != null && it.second != null }.groupBy({ it.first }, { it.second.lowercase() }).values.map { it.toSet() }
+        return expected.firstOrNull { it !in existing }?.let { "$table 테이블에 ${it.joinToString()} 유일 제약 없음" }
     }
 
     companion object {

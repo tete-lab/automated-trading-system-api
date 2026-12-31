@@ -46,7 +46,7 @@ interface TradeOrderRepository : JpaRepository<TradeOrder, Long> {
     fun findAllByAccountIdAndStockCodeAndOrderDateBetween(accountId: Long, stockCode: String, from: LocalDate, to: LocalDate): List<TradeOrder>
     fun findFirstByAccountIdOrderByIdDesc(accountId: Long): TradeOrder?
     fun findByIdAndAccountId(id: Long, accountId: Long): TradeOrder?
-    fun countByIdempotencyKeyStartingWithAndStatus(prefix: String, status: OrderStatus): Int
+    fun countByIdempotencyKeyStartingWithAndStatusIn(prefix: String, statuses: Collection<OrderStatus>): Int
 }
 
 interface TradePositionStopRepository : JpaRepository<TradePositionStop, Long> {

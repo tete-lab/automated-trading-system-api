@@ -43,11 +43,12 @@ class TradeControlService(
     private val duplicates: DuplicateAccounts,
     private val kiwoom: KiwoomTradeClient,
     private val logs: TradeLogService,
+    private val lock: TradeLock,
     private val clock: Clock,
     @Value("\${ats.autotrade.live-enabled:false}") private val liveEnabled: Boolean,
     transactionManager: PlatformTransactionManager,
 ) {
-    // 요청 하나가 영속성 컨텍스트를 같이 쓰므로, 잠근 뒤 최신 값을 읽도록 새 트랜잭션을 쓴다.
+    // 기본 설정을 만들 때만 쓴다. 그 밖의 변경은 모두 lock으로 한다.
     private val transaction = TransactionTemplate(transactionManager).apply {
         propagationBehavior = TransactionDefinition.PROPAGATION_REQUIRES_NEW
     }
@@ -69,7 +70,7 @@ class TradeControlService(
     fun updateSetting(memberId: Long, accountId: Long, req: TradeSettingDto) {
         if (req.shortPeriod >= req.longPeriod) throw BadRequestException("단기 기간은 장기 기간보다 짧아야 합니다.")
         if (req.buyRsi >= req.sellRsi) throw BadRequestException("매수 RSI는 매도 RSI보다 작아야 합니다.")
-        change(memberId, accountId) { setting ->
+        change(memberId, accountId, withAccount = true) { setting ->
             val account = accounts.findById(accountId).orElseThrow()
             account.buyRsi = req.buyRsi
             account.sellRsi = req.sellRsi
@@ -128,14 +129,19 @@ class TradeControlService(
     /** 새 주문을 바로 막는다. 이미 접수된 주문은 그대로 남으므로 따로 취소해야 한다. */
     fun stop(memberId: Long, accountId: Long) = change(memberId, accountId) { setting ->
         setting.stopped = true
+        setting.stopCount++
         setting.liveConfirmedAt = null
         logs.event(accountId, setting.mode, "STOPPED", "즉시 정지했습니다.")
     }
 
     fun resume(memberId: Long, accountId: Long, confirmAccountNum: String?) {
         val mine = findMine(memberId, accountId)
-        val verifiedKey = if (settingOf(accountId).mode == TradeMode.LIVE) verifyLiveAccount(mine, confirmAccountNum) else null
+        val before = settingOf(accountId)
+        val stopCount = before.stopCount
+        val verifiedKey = if (before.mode == TradeMode.LIVE) verifyLiveAccount(mine, confirmAccountNum) else null
         change(memberId, accountId) { setting ->
+            // 계좌를 확인하는 몇 초 사이에 누른 정지가 이긴다.
+            if (setting.stopCount != stopCount) throw BadRequestException("확인하는 동안 즉시 정지를 다시 눌러 정지를 풀지 않았습니다. 풀려면 다시 시도하세요.")
             if (setting.mode == TradeMode.LIVE) {
                 requireSameKey(accounts.findById(accountId).orElseThrow(), verifiedKey)
                 setting.liveConfirmedAt = LocalDateTime.now(clock)
@@ -247,11 +253,11 @@ class TradeControlService(
     private fun findOrder(accountId: Long, orderId: Long): TradeOrder = orders.findByIdAndAccountId(orderId, accountId)
         ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "주문을 찾을 수 없습니다.")
 
-    private fun change(memberId: Long, accountId: Long, block: (TradeSetting) -> Unit) {
+    private fun change(memberId: Long, accountId: Long, withAccount: Boolean = false, block: (TradeSetting) -> Unit) {
         findMine(memberId, accountId)
         settingOf(accountId)
-        transaction.executeWithoutResult {
-            val setting = settings.lock(accountId)!!
+        lock.run(accountId, withAccount) { locked ->
+            val setting = locked!!
             block(setting)
             setting.updatedAt = LocalDateTime.now(clock)
         }

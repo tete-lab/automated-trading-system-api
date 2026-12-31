@@ -1,2 +1,3 @@
 org.springframework.boot.env.EnvironmentPostProcessor=\
-com.ats.server.global.config.StartupGuard
+com.ats.server.global.config.StartupGuard,\
+com.ats.server.global.config.OpenInViewOff

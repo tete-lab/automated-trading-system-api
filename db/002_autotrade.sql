@@ -1,6 +1,6 @@
 -- 자동매매(2단계). 새 버전을 배포하기 전에 실행한다.
 -- 새 테이블만 만들고 기존 테이블은 바꾸지 않으므로 이전 버전 서버는 영향을 받지 않는다.
--- 이미 있는 테이블은 건너뛰므로 중간에 끊겼으면 처음부터 다시 실행해도 된다. 서버는 기동할 때 테이블과 칸이 다 있는지 검사한다.
+-- 이미 있는 테이블은 건너뛰므로 중간에 끊겼으면 처음부터 다시 실행해도 된다. 서버는 기동할 때 테이블, 칸, 유일 제약이 다 있는지 검사한다.
 -- 되돌리기: 002_autotrade_rollback.sql
 
 -- 증권사 토큰(시스템용과 계좌용). 항상 암호화해 저장한다. 시스템 토큰은 account_id가 NULL이다.
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS trade_setting (
     account_id         BIGINT         NOT NULL PRIMARY KEY,
     mode               VARCHAR(10)    NOT NULL,
     stopped            BIT(1)         NOT NULL,
+    stop_count         INT            NOT NULL DEFAULT 0,
     live_confirmed_at  DATETIME(6)    NULL,
     sell_scope         VARCHAR(10)    NOT NULL,
     cross_basis        VARCHAR(10)    NOT NULL,
@@ -88,6 +89,8 @@ CREATE TABLE IF NOT EXISTS trade_order (
     filled_price    DECIMAL(15, 2) NOT NULL,
     updated_at      DATETIME(6)    NOT NULL,
     CONSTRAINT uk_trade_order_key UNIQUE (idempotency_key),
+    -- 키움 주문번호는 날마다 다시 쓰고 모의투자와 실거래가 따로 매기므로 날짜와 모드까지 묶는다. 번호가 없는 주문(NULL)은 여러 개 있어도 된다.
+    CONSTRAINT uk_trade_order_broker_no UNIQUE (account_id, mode, order_date, broker_order_no),
     INDEX idx_trade_order_account (account_id, mode, order_date)
 ) DEFAULT CHARSET = utf8mb4;
 
@@ -179,3 +182,14 @@ CREATE TABLE IF NOT EXISTS market_day (
     close_time  TIME        NULL,
     fetched_at  DATETIME(6) NOT NULL
 ) DEFAULT CHARSET = utf8mb4;
+
+-- 이 파일의 예전 내용을 이미 실행한 DB에는 나중에 추가한 칸과 유일 제약만 더한다. 이미 있으면 아무것도 하지 않는다.
+SET @sql = IF((SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'trade_setting' AND column_name = 'stop_count') = 0,
+    'ALTER TABLE trade_setting ADD COLUMN stop_count INT NOT NULL DEFAULT 0 AFTER stopped', 'DO 0');
+PREPARE add_if_missing FROM @sql;
+EXECUTE add_if_missing;
+SET @sql = IF((SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 'trade_order' AND index_name = 'uk_trade_order_broker_no') = 0,
+    'ALTER TABLE trade_order ADD CONSTRAINT uk_trade_order_broker_no UNIQUE (account_id, mode, order_date, broker_order_no)', 'DO 0');
+PREPARE add_if_missing FROM @sql;
+EXECUTE add_if_missing;
+DEALLOCATE PREPARE add_if_missing;

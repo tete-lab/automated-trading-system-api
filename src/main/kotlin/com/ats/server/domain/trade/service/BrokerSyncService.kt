@@ -14,7 +14,6 @@ import com.ats.server.domain.trade.repository.BrokerBalanceRepository
 import com.ats.server.domain.trade.repository.BrokerHoldingRepository
 import com.ats.server.domain.trade.repository.BrokerOrderRepository
 import com.ats.server.domain.trade.repository.TradeOrderRepository
-import com.ats.server.domain.trade.repository.TradeSettingRepository
 import com.ats.server.domain.trade.rule.OrderReconciler
 import com.ats.server.infra.kiwoom.client.KiwoomBalance
 import com.ats.server.infra.kiwoom.client.KiwoomDeposit
@@ -24,9 +23,6 @@ import com.ats.server.infra.kiwoom.client.KiwoomSession
 import com.ats.server.infra.kiwoom.client.KiwoomTradeClient
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
-import org.springframework.transaction.PlatformTransactionManager
-import org.springframework.transaction.TransactionDefinition
-import org.springframework.transaction.support.TransactionTemplate
 import java.time.Clock
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -43,15 +39,11 @@ class BrokerSyncService(
     private val holdings: BrokerHoldingRepository,
     private val brokerOrders: BrokerOrderRepository,
     private val tradeOrders: TradeOrderRepository,
-    private val settings: TradeSettingRepository,
     private val ledgers: LedgerService,
     private val clock: Clock,
-    transactionManager: PlatformTransactionManager,
+    private val lock: TradeLock,
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
-    private val transaction = TransactionTemplate(transactionManager).apply {
-        propagationBehavior = TransactionDefinition.PROPAGATION_REQUIRES_NEW
-    }
 
     /** 실패하면 이유를 저장하고 null을 돌려준다. 마지막으로 성공한 잔고는 지우지 않는다. */
     fun sync(accountId: Long): BrokerState? {
@@ -61,7 +53,7 @@ class BrokerSyncService(
         } catch (e: Exception) {
             log.warn("키움 동기화 실패 (계좌 $accountId): ${e.javaClass.simpleName} ${e.message?.take(200)}")
             val message = if (e is KiwoomReadException || e is IllegalStateException || e is IllegalArgumentException) e.message!! else "키움에 연결하지 못했습니다. (${e.javaClass.simpleName})"
-            transaction.executeWithoutResult {
+            lock.run(accountId) {
                 val row = balances.findById(accountId).orElseGet { BrokerBalance(accountId) }
                 row.errorMessage = message.take(500)
                 row.errorAt = LocalDateTime.now(clock)
@@ -102,11 +94,11 @@ class BrokerSyncService(
 
         fun read(lastTry: Boolean): Pair<BrokerState, Boolean> {
             val (state, rows) = withFreshToken(accountId) { fetch(account, dates) }
-            return state to transaction.execute { save(accountId, mode, state, rows, missedFrom < oldest, lastTry) }!!
+            return state to lock.run(accountId) { save(accountId, mode, state, rows, missedFrom < oldest, lastTry) }
         }
-        val (state, matched) = read(lastTry = false)
+        val (state, done) = read(lastTry = false)
         // 주문내역과 잔고를 읽는 사이에 체결되면 어긋나 보일 수 있으므로, 한 번 더 읽어도 다를 때만 멈춘다.
-        return if (matched) state else read(lastTry = true).first
+        return if (done) state else read(lastTry = true).first
     }
 
     private fun fetch(account: MemberAccount, dates: Set<LocalDate>): Pair<BrokerState, Map<LocalDate, List<KiwoomOrderRow>>> {
@@ -116,17 +108,16 @@ class BrokerSyncService(
         return BrokerState(kiwoom.deposit(session), kiwoom.balance(session)) to rows
     }
 
-    /** 자동매매 장부가 잔고와 맞으면 true */
+    /** 자동매매 장부와 잔고 확인이 끝났으면 true. 어긋난 것이 있어 한 번 더 읽어야 하면 false */
     private fun save(
         accountId: Long, mode: TradeMode, state: BrokerState, rowsByDate: Map<LocalDate, List<KiwoomOrderRow>>, unseenDays: Boolean, stopMismatch: Boolean,
     ): Boolean {
-        settings.lock(accountId)
         val now = LocalDateTime.now(clock)
         val total = state.balance
-        balances.save(
+        val balance = balances.save(
             BrokerBalance(
                 accountId, state.deposit.deposit, state.deposit.orderable, total.purchaseAmount, total.evalAmount,
-                total.profit, total.profitRate, total.totalAsset, syncedAt = now,
+                total.profit, total.profitRate, total.totalAsset, syncedAt = balances.findById(accountId).orElse(null)?.syncedAt,
             )
         )
         val oldHoldings = holdings.findAllByAccountId(accountId).associateBy { it.stockCode }
@@ -153,7 +144,10 @@ class BrokerSyncService(
         brokerOrders.flush()
         val mismatches = mismatches(accountId, mode, total, rowsByDate, unseenDays, now)
         if (stopMismatch) mismatches.forEach { (position, reason) -> ledgers.stop(accountId, mode, position.stockCode, position.stockName, reason) }
-        return mismatches.isEmpty()
+        // 어긋난 것을 한 번 더 확인해야 하면 시각을 그대로 둔다. 두 번째 읽기가 실패해도 다음 동기화가 못 본 날부터 다시 확인한다.
+        val done = mismatches.isEmpty() || stopMismatch
+        if (done) balance.syncedAt = now
+        return done
     }
 
     /** 자동매매가 샀다고 적힌 수량을 더는 믿을 수 없는 종목과 이유. 이미 멈춘 종목은 뺀다. */

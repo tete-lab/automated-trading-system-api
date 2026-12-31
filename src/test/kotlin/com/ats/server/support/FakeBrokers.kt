@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * 응답 형식은 키움 REST API 문서와 한투 공식 예제에 나온 필드 이름을 따랐다. 실제 서버의 동작을 보장하지는 않는다.
  */
 class FakeBrokers(private val clock: Clock) : AutoCloseable {
-    enum class OrderBehavior { FILL, KEEP_OPEN, REJECT, ACCEPT_BUT_HANG, HANG_WITHOUT_ACCEPT, ACCEPT_BUT_503, TOO_MANY }
+    enum class OrderBehavior { FILL, KEEP_OPEN, REJECT, ACCEPT_BUT_HANG, HANG_WITHOUT_ACCEPT, ACCEPT_BUT_503, TOO_MANY, REJECT_TOKEN }
 
     class Holding(var qty: Long, val name: String, val avgPrice: Long)
     class Order(
@@ -65,6 +65,9 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     /** 접수된 주문의 남은 수량을 0으로 알려준다. */
     @Volatile var hideRemaining = false
     @Volatile var kisHangs = false
+    @Volatile var tokenFails = false
+    /** 이 API에 답하기 직전에 할 일 */
+    val before = ConcurrentHashMap<String, () -> Unit>()
     @Volatile var riskFlags: Map<String, String> = emptyMap()
 
     val url: String get() = "http://127.0.0.1:${server.address.port}"
@@ -85,7 +88,7 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     fun reset() {
         calls.clear(); holdings.clear(); orders.clear(); prices.clear(); basePrices.clear(); names.clear(); adjustedBars.clear(); rawBars.clear(); zeroVolumeDays.clear(); holidays.clear()
         behaviors.clear(); behavior = OrderBehavior.FILL; cash = 10_000_000; quoteAgeSeconds = 1; kiwoomReadFails = false; rejectNextToken = false; riskFlags = emptyMap()
-        accountNumber = "5000000111"; clockSkewSeconds = 0; hideRemaining = false; kisHangs = false
+        accountNumber = "5000000111"; clockSkewSeconds = 0; hideRemaining = false; kisHangs = false; tokenFails = false; before.clear()
     }
 
     /** 사용자가 키움 앱에서 직접 낸 주문 */
@@ -104,7 +107,9 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
         val api = exchange.requestHeaders.getFirst("api-id") ?: exchange.requestHeaders.getFirst("tr_id") ?: path.substringAfterLast("/")
         val auth = exchange.requestHeaders.getFirst("Authorization")
         calls += Call(name, api, auth, body)
+        before[api]?.invoke()
         when {
+            tokenFails && path.endsWith("/oauth2/token") -> reply(exchange, mapOf("message" to "점검 중"), 503)
             path.endsWith("/oauth2/token") -> reply(exchange, mapOf("return_code" to 0, "token" to "${name}-token-${tokenSequence.incrementAndGet()}-${body!!["appkey"].asText()}", "token_type" to "bearer", "expires_dt" to "20990101000000"))
             path.endsWith("/oauth2/revoke") -> reply(exchange, mapOf("return_code" to 0))
             path.endsWith("/oauth2/tokenP") -> reply(exchange, mapOf("access_token" to "kis-token", "token_type" to "Bearer", "access_token_token_expired" to "2099-01-01 00:00:00"))
@@ -164,6 +169,7 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
         when (behavior) {
             OrderBehavior.REJECT -> return reply(exchange, mapOf("return_code" to 20, "return_msg" to "매수증거금이 부족합니다"))
             OrderBehavior.TOO_MANY -> return reply(exchange, mapOf("return_code" to 5, "return_msg" to "허용된 요청 개수를 초과하였습니다[1700]"), 429)
+            OrderBehavior.REJECT_TOKEN -> return reply(exchange, mapOf("return_code" to 3, "return_msg" to "인증에 실패했습니다[8005:Token이 유효하지 않습니다]"))
             OrderBehavior.HANG_WITHOUT_ACCEPT -> { Thread.sleep(2_000); return exchange.close() }
             else -> Unit
         }

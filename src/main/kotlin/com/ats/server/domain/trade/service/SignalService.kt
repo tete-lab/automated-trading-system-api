@@ -18,9 +18,6 @@ import com.ats.server.domain.trade.rule.SignalResult
 import com.ats.server.domain.trade.rule.SignalRule
 import com.ats.server.global.error.BadRequestException
 import org.springframework.stereotype.Service
-import org.springframework.transaction.PlatformTransactionManager
-import org.springframework.transaction.TransactionDefinition
-import org.springframework.transaction.support.TransactionTemplate
 import java.math.BigDecimal
 import java.time.Clock
 import java.time.LocalDate
@@ -43,12 +40,8 @@ class SignalService(
     private val masters: StockMasterRepository,
     private val market: KisMarketService,
     private val clock: Clock,
-    transactionManager: PlatformTransactionManager,
+    private val lock: TradeLock,
 ) {
-    private val transaction = TransactionTemplate(transactionManager).apply {
-        propagationBehavior = TransactionDefinition.PROPAGATION_REQUIRES_NEW
-    }
-
     /** 오늘 것은 장이 끝난 뒤(16시)부터 쓴다. */
     fun latestCompletedDate(): LocalDate? {
         val now = LocalDateTime.now(clock)
@@ -132,32 +125,36 @@ class SignalService(
 
     private fun evaluate(code: String, bars: List<Bar>?, marketDates: List<LocalDate>, baseDate: LocalDate, config: SignalConfig): SignalResult {
         if (bars == null) return SignalRule.excluded("한투에서 $code 수정주가를 받지 못했습니다.")
-        return dataProblem(bars, marketDates, baseDate, config)?.let(SignalRule::excluded) ?: SignalRule.evaluate(bars, config)
+        if (bars.lastOrNull()?.date != baseDate) return SignalRule.excluded("$baseDate 시세가 없음")
+        val (usable, problem) = usableBars(bars, marketDates)
+        if (usable.size >= config.requiredBars) return SignalRule.evaluate(usable, config)
+        return SignalRule.excluded(problem ?: "시세가 ${bars.size}일치뿐임 (${config.requiredBars}일 필요)")
     }
 
-    private fun dataProblem(bars: List<Bar>, marketDates: List<LocalDate>, baseDate: LocalDate, config: SignalConfig): String? {
-        val last = bars.lastOrNull()
-        val dates = bars.map { it.date }.toSet()
-        val from = bars.firstOrNull()?.date
-        return when {
-            last?.date != baseDate -> "$baseDate 시세가 없음"
-            last.volume <= 0 -> "기준일에 거래가 없음 (거래정지 등)"
-            bars.size < config.requiredBars -> "시세가 ${bars.size}일치뿐임 (${config.requiredBars}일 필요)"
-            marketDates.any { it > from && it !in dates } -> "중간에 빠진 날이 있음"
-            // 거래정지 동안의 같은 가격이 평균과 RSI를 왜곡한다.
-            bars.any { it.volume <= 0 } -> "계산 기간에 거래가 없는 날이 있음 (거래정지 등, 마지막 ${bars.last { it.volume <= 0 }.date})"
-            bars.any { it.close <= 0 } -> "종가가 올바르지 않은 날이 있음"
+    /**
+     * 믿을 수 없는 날이 있으면 그 뒤의 일봉만 쓴다. 계산에 쓰지 않는 오래전 거래정지 때문에 보유 종목의 매도 신호까지 막지 않는다.
+     * 정지 동안의 같은 가격과 재개한 날의 급락은 남는 일봉에 들어가지 않으므로 평균과 RSI를 왜곡하지 못한다.
+     * 남는 일봉과, 잘라낸 마지막 이유를 돌려준다.
+     */
+    private fun usableBars(bars: List<Bar>, marketDates: List<LocalDate>): Pair<List<Bar>, String?> {
+        for (i in bars.indices.reversed()) {
+            val bar = bars[i]
+            if (bar.volume <= 0) return bars.drop(i + 1) to "계산 기간에 거래가 없는 날이 있음 (거래정지 등, 마지막 ${bar.date})"
+            if (bar.close <= 0) return bars.drop(i + 1) to "종가가 올바르지 않은 날이 있음 (${bar.date})"
+            val before = bars.getOrNull(i - 1) ?: break
+            if (marketDates.any { it > before.date && it < bar.date }) return bars.drop(i) to "중간에 빠진 날이 있음 (${bar.date} 이전)"
             // 하루 가격제한폭은 30%다. 수정주가인데도 그보다 크게 변했으면 믿을 수 없다.
-            bars.zipWithNext().any { (a, b) -> abs(b.close / a.close - 1) > MAX_DAILY_CHANGE } -> "하루 가격제한폭을 넘는 변화가 있음 (신규 상장, 정리매매 등)"
-            else -> null
+            if (before.close > 0 && abs(bar.close / before.close - 1) > MAX_DAILY_CHANGE) {
+                return bars.drop(i) to "하루 가격제한폭을 넘는 변화가 있음 (신규 상장, 정리매매 등, ${bar.date})"
+            }
         }
+        return bars to null
     }
 
     private fun save(
         accountId: Long, baseDate: LocalDate, codes: List<String>, results: Map<String, SignalResult>,
         ranks: Map<String, RankedStock>, mine: Map<String, String>, names: Map<String, String>,
-    ) = transaction.executeWithoutResult {
-        settings.lock(accountId) // 주문과 분석이 같은 신호를 동시에 바꾸지 않게 한다
+    ) = lock.run(accountId) { // 주문과 분석이 같은 신호를 동시에 바꾸지 않게 한다
         val now = LocalDateTime.now(clock)
         signals.findAllByAccountIdAndStatus(accountId, SignalStatus.WAITING).filter { it.baseDate < baseDate }.forEach {
             it.status = SignalStatus.EXPIRED

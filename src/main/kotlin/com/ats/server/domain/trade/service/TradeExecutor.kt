@@ -11,6 +11,7 @@ import com.ats.server.domain.trade.entity.Side
 import com.ats.server.domain.trade.entity.SignalStatus
 import com.ats.server.domain.trade.entity.TradeMode
 import com.ats.server.domain.trade.entity.TradeOrder
+import com.ats.server.domain.trade.entity.TradeSetting
 import com.ats.server.domain.trade.entity.TradeSignal
 import com.ats.server.domain.trade.repository.BrokerHoldingRepository
 import com.ats.server.domain.trade.repository.TradeOrderRepository
@@ -27,9 +28,6 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.stereotype.Service
-import org.springframework.transaction.PlatformTransactionManager
-import org.springframework.transaction.TransactionDefinition
-import org.springframework.transaction.support.TransactionTemplate
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.time.Clock
@@ -62,12 +60,9 @@ class TradeExecutor(
     private val logs: TradeLogService,
     private val clock: Clock,
     @Value("\${ats.autotrade.live-enabled:false}") private val liveEnabled: Boolean,
-    transactionManager: PlatformTransactionManager,
+    private val lock: TradeLock,
 ) {
     private val log = LoggerFactory.getLogger(javaClass)
-    private val transaction = TransactionTemplate(transactionManager).apply {
-        propagationBehavior = TransactionDefinition.PROPAGATION_REQUIRES_NEW
-    }
 
     /** 한 계좌를 한 번 처리한다. 장중에 1분마다 불린다. */
     fun run(accountId: Long) {
@@ -130,9 +125,9 @@ class TradeExecutor(
         val previousDay = market.previousOpenDay(today)
 
         val (order, denied) = try {
-            transaction.execute {
-                reserve(signal, side, quote, quotes, orderable, synced, marketDay, previousDay)
-            }!!
+            lock.run(signal.accountId) { setting ->
+                reserve(setting!!, signal, side, quote, quotes, orderable, synced, marketDay, previousDay)
+            }
         } catch (e: DataIntegrityViolationException) {
             null to GuardResult.Denied("DUPLICATE", "같은 신호로 이미 주문했습니다.")
         }
@@ -147,10 +142,9 @@ class TradeExecutor(
 
     /** 잠근 상태에서 검사하고 주문을 먼저 저장한다. */
     private fun reserve(
-        signalBefore: TradeSignal, side: Side, quote: Quote?, quotes: Map<String, Quote?>, orderable: Long?, synced: BrokerState?,
+        setting: TradeSetting, signalBefore: TradeSignal, side: Side, quote: Quote?, quotes: Map<String, Quote?>, orderable: Long?, synced: BrokerState?,
         marketDay: MarketDay?, previousDay: LocalDate?,
     ): Pair<TradeOrder?, GuardResult.Denied?> {
-        val setting = settings.lock(signalBefore.accountId)!!
         val account = accounts.findById(signalBefore.accountId).orElseThrow()
         val signal = signals.findById(signalBefore.id!!).orElse(null)
         val now = LocalDateTime.now(clock)
@@ -180,9 +174,9 @@ class TradeExecutor(
         }
         result as GuardResult.Allowed
         val simulated = !setting.mode.sendsOrders
-        // 키움이 받지 않은 것이 확실한 매도만 번호를 붙여 다시 낸다. 그 밖에는 유일 키가 두 번째 주문을 막는다.
-        val throttled = orders.countByIdempotencyKeyStartingWithAndStatus(idempotencyKey(account, signal, side), OrderStatus.THROTTLED)
-        val key = idempotencyKey(account, signal, side) + if (throttled > 0) ":$throttled" else ""
+        // 접수되지 않은 것이 확실한 주문이 있을 때만 번호를 붙여 다시 낸다. 그 밖에는 유일 키가 두 번째 주문을 막는다.
+        val failed = orders.countByIdempotencyKeyStartingWithAndStatusIn(idempotencyKey(account, signal, side), OrderStatus.RETRYABLE)
+        val key = idempotencyKey(account, signal, side) + if (failed > 0) ":$failed" else ""
         val order = orders.saveAndFlush(
             TradeOrder(
                 accountId = signal.accountId, mode = setting.mode, signalId = signal.id!!,
@@ -203,46 +197,56 @@ class TradeExecutor(
 
     private fun send(accountId: Long, order: TradeOrder, signal: TradeSignal) {
         // 토큰 발급과 호출 간격 대기를 먼저 끝내고, 보내기 직전에 정지와 모드를 다시 확인한다.
+        var checked = false // 마지막 검사를 통과해 전송을 시작했는지
         val result = try {
             val session = broker.session(accounts.findById(accountId).orElseThrow())
             kiwoom.order(session, order.side, order.stockCode, order.qty, order.price, order.orderType) {
                 val setting = settings.findById(accountId).orElseThrow()
-                if (setting.mode != order.mode) "거래 모드가 바뀌었습니다."
+                val problem = if (setting.mode != order.mode) "거래 모드가 바뀌었습니다."
                 else OrderGuard.modeProblem(setting, accounts.findById(accountId).orElseThrow().tradeState(), liveEnabled)?.message
+                checked = problem == null
+                problem
             }
         } catch (e: Exception) {
-            // order()는 전송 중 오류를 결과로 돌려준다. 여기로 오는 것은 토큰 발급 실패처럼 보내기 전 오류다.
-            SendResult.NotSent("키움 접속 준비에 실패했습니다. (${e.javaClass.simpleName})")
+            // 토큰 발급 실패처럼 보내기 전 오류만 보내지 않은 것으로 본다. 전송을 시작한 뒤의 오류는 접수됐을 수 있다.
+            if (checked) SendResult.Unknown("주문을 보내는 중 오류가 났습니다. (${e.javaClass.simpleName})")
+            else SendResult.NotSent("키움 접속 준비에 실패했습니다. (${e.javaClass.simpleName})")
         }
+        val sell = order.side == Side.SELL
         val (status, message) = when (result) {
             is SendResult.Accepted -> OrderStatus.ACCEPTED to "키움 접수 (주문번호 ${result.orderNo})"
-            is SendResult.Rejected -> (if (result.throttled) OrderStatus.THROTTLED else OrderStatus.REJECTED) to result.message
-            is SendResult.NotSent -> OrderStatus.NOT_SENT to result.message
+            is SendResult.Rejected -> when {
+                result.throttled -> OrderStatus.THROTTLED
+                sell && result.authFailed -> OrderStatus.UNPLACED
+                else -> OrderStatus.REJECTED
+            } to result.message
+            is SendResult.NotSent -> (if (sell) OrderStatus.UNPLACED else OrderStatus.NOT_SENT) to result.message
             is SendResult.Unknown -> OrderStatus.UNKNOWN to "${result.message} 다시 보내지 않고 주문내역으로 확인합니다."
         }
-        transaction.executeWithoutResult {
-            settings.lock(accountId)
+        lock.run(accountId) {
             val saved = orders.findById(order.id!!).orElseThrow()
             // 그 사이 다른 실행이 조회로 이미 맞췄으면 덮어쓰지 않는다.
             if (saved.brokerOrderNo == null) {
-                saved.status = status
-                saved.message = message.take(500)
-                saved.brokerOrderNo = (result as? SendResult.Accepted)?.orderNo
+                val number = (result as? SendResult.Accepted)?.orderNo
+                val taken = number != null && orders.findAllByAccountIdAndOrderDateIn(accountId, listOf(saved.orderDate)).any { it.mode == saved.mode && it.brokerOrderNo == number }
+                saved.status = if (taken) OrderStatus.UNKNOWN else status
+                saved.message = if (taken) "키움이 준 주문번호 $number 이(가) 이미 다른 자동 주문에 연결되어 있습니다. 확인이 필요합니다." else message.take(500)
+                saved.brokerOrderNo = number.takeUnless { taken }
                 saved.updatedAt = LocalDateTime.now(clock)
-                if (status == OrderStatus.THROTTLED && order.side == Side.SELL) retrySell(signal, order)
+                if (sell && status in OrderStatus.RETRYABLE) retrySell(signal, order, message)
             }
         }
         logs.signal(signal, order.mode, order.side, status.name, "${order.describe()}: $message")
         if (result is SendResult.Rejected && result.authFailed) tokens.forget(accountId)
     }
 
-    /** 보유분을 파는 주문은 놓치면 손실이 커질 수 있어, 키움이 받지 않은 것이 확실할 때만 다음 실행(1분 뒤)에서 새로 검사하고 다시 낸다. */
-    private fun retrySell(signal: TradeSignal, order: TradeOrder) {
-        val tried = orders.findAllByAccountIdAndOrderDateIn(order.accountId, listOf(order.orderDate)).count { it.signalId == order.signalId && it.status == OrderStatus.THROTTLED }
+    /** 보유분을 파는 주문은 놓치면 손실이 커질 수 있어, 접수되지 않은 것이 확실할 때만 다음 실행(1분 뒤)에서 새로 검사하고 다시 낸다. */
+    private fun retrySell(signal: TradeSignal, order: TradeOrder, message: String) {
+        val tried = orders.findAllByAccountIdAndOrderDateIn(order.accountId, listOf(order.orderDate)).count { it.signalId == order.signalId && it.status in OrderStatus.RETRYABLE }
         if (tried >= MAX_SELL_ATTEMPTS) return
         signals.findById(signal.id!!).orElse(null)?.apply {
             status = SignalStatus.WAITING
-            statusReason = "키움 요청 한도에 걸려 다시 시도합니다. ($tried/${MAX_SELL_ATTEMPTS}회)"
+            statusReason = "접수되지 않아 다시 시도합니다. ($tried/${MAX_SELL_ATTEMPTS}회) $message".take(500)
             updatedAt = LocalDateTime.now(clock)
         }
     }
@@ -253,8 +257,7 @@ class TradeExecutor(
         return null
     }
 
-    private fun updateSignal(signal: TradeSignal, status: SignalStatus, reason: String) = transaction.executeWithoutResult {
-        settings.lock(signal.accountId)
+    private fun updateSignal(signal: TradeSignal, status: SignalStatus, reason: String) = lock.run(signal.accountId) {
         val saved = signals.findById(signal.id!!).orElse(null)
         if (saved != null && saved.status == SignalStatus.WAITING) {
             saved.status = status
