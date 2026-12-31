@@ -1,5 +1,9 @@
 package com.ats.server
 
+import com.ats.server.domain.trade.repository.TradePositionStopRepository
+import com.ats.server.domain.trade.repository.TradeOrderRepository
+import com.ats.server.domain.trade.entity.TradePositionStop
+import com.ats.server.domain.trade.entity.OrderStatus
 import com.ats.server.domain.trade.entity.TradeMode
 import com.ats.server.domain.trade.entity.TradeSetting
 import com.ats.server.domain.trade.repository.TradeSettingRepository
@@ -29,7 +33,7 @@ import kotlin.concurrent.thread
 class DemoData {
     @Bean
     fun seed(
-        fixture: TradeFixture, settings: TradeSettingRepository, market: KisMarketService, broker: BrokerSyncService, signals: SignalService, executor: TradeExecutor,
+        fixture: TradeFixture, settings: TradeSettingRepository, market: KisMarketService, broker: BrokerSyncService, signals: SignalService, executor: TradeExecutor, orders: TradeOrderRepository, stops: TradePositionStopRepository,
     ) = ApplicationRunner {
         val base = generateSequence(LocalDate.now().minusDays(1)) { it.minusDays(1) }.first { it.dayOfWeek < DayOfWeek.SATURDAY }
         val today = generateSequence(base.plusDays(1)) { it.plusDays(1) }.first { it.dayOfWeek < DayOfWeek.SATURDAY }
@@ -58,7 +62,11 @@ class DemoData {
         broker.sync(id)
         signals.analyze(id)
         executor.run(id)
+        // 응답을 못 받은 주문과 비슷한 주문: 화면에서 연결해 볼 수 있다
+        val unknown = orders.findAll().single { it.status == OrderStatus.UNKNOWN }
+        fake.manual("900012", "매수", unknown.qty, clock.now.minusMinutes(5))
         broker.sync(id)
+        stops.save(TradePositionStop(accountId = id, mode = TradeMode.MOCK, stockCode = "800001", stockName = "가상종목1", reason = "자동매매가 산 수량은 10주인데 키움 잔고는 3주입니다. 모의투자 초기화, 출고, 액면병합 등을 확인하세요.", stoppedAt = clock.now))
         thread(isDaemon = true) { while (true) { Thread.sleep(1000); clock.now = clock.now.plusSeconds(1) } }
     }
 }
