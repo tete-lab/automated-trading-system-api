@@ -5,42 +5,52 @@ on:
     branches:
       - main
 
+# 두 배포가 동시에 서버를 바꾸지 않도록 하나씩 실행한다.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   deploy:
     name: Build & Deploy Backend
     runs-on: ubuntu-latest
 
+    # 외부 액션에는 서버 SSH 키를 넘기므로 버전 이름이 아니라 커밋 해시로 고정한다.
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Copy files to remote server
-        uses: appleboy/scp-action@master
+      - name: Test deploy script
+        run: bash deploy/test.sh
+
+      # 커밋된 파일만 묶어 보낸다. 서버에서는 커밋마다 새 폴더에 풀어, 지운 파일이나 다른 버전이 섞이지 않는다.
+      - name: Pack source
+        run: git archive --format=tar.gz -o release.tar.gz HEAD -- . ':!document'
+
+      - name: Copy source to server
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1.0.0
         with:
           host: ${{ secrets.BACKEND_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: "."
-          target: "/home/ubuntu/automated-trading-system-api"
+          source: release.tar.gz
+          target: /home/ubuntu/automated-trading-system-api/releases/${{ github.sha }}-${{ github.run_attempt }}
 
-      - name: SSH and deploy
-        uses: appleboy/ssh-action@master
+      # 설정 검사와 빌드가 끝난 뒤에만 교체하고, 새 버전이 뜨지 않으면 이전 이미지로 복구한다. (deploy/deploy.sh)
+      - name: Deploy
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         with:
           host: ${{ secrets.BACKEND_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
+          command_timeout: 30m
           script: |
-            cd /home/ubuntu/automated-trading-system-api
             set -e
-            # 환경변수가 빠졌거나 빌드가 실패하면, 돌고 있는 서버를 내리지 않고 여기서 멈춘다.
-            docker compose config -q
-            docker compose build
-            docker compose up -d
-            # 새 서버가 인증 없는 요청을 401로 거절하면 정상 기동으로 본다. (최대 2분)
-            for i in $(seq 1 24); do
-              code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8002/api/v1/auth/me || true)
-              if [ "$code" = "401" ]; then echo "서버 기동 확인"; exit 0; fi
-              sleep 5
-            done
-            echo "서버가 뜨지 않았습니다. 서버에서 docker logs ats-backend 를 확인하세요."
-            exit 1
+            cd /home/ubuntu/automated-trading-system-api/releases/${{ github.sha }}-${{ github.run_attempt }}
+            tar -xzf release.tar.gz
+            bash deploy/deploy.sh deploy

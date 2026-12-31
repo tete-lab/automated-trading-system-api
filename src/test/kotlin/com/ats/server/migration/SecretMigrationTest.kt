@@ -14,6 +14,7 @@ import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.security.crypto.password.PasswordEncoder
 import java.util.Base64
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -90,6 +91,31 @@ class SecretMigrationTest @Autowired constructor(
         assertTrue(error.message!!.contains("001_widen_account_keys.sql"))
         assertEquals("plain-key", apiKey())
         assertEquals("plain-pw", password())
+    }
+
+    @Test
+    fun `72바이트가 넘는 평문 비밀번호도 해시로 바꾸고 그대로 로그인된다`() {
+        val long = "가나다라마바사아자차카타파하".repeat(3) // 126바이트
+        jdbc.update("update member set password = ? where member_id = 900", long)
+
+        migration.migrate("encrypt")
+
+        assertTrue(password().startsWith("$2"))
+        assertTrue(encoder.matches(long, password()))
+        assertFalse(encoder.matches(long.dropLast(1), password())) // 72바이트에서 잘라 비교하지 않는다
+    }
+
+    @Test
+    fun `풀 수 없는 암호문이 있으면 어느 줄인지 알려주고 아무것도 바꾸지 않는다`() {
+        for (broken in listOf("enc:v1:not base64!", "enc:v1:", "enc:v1:QUJD")) {
+            jdbc.update("update member_account set secret_key = ? where member_account_id = 900", broken)
+            for (mode in listOf("encrypt", "decrypt")) {
+                val error = assertThrows<IllegalStateException> { migration.migrate(mode) }
+                assertTrue(error.message!!.contains("member_account 900 번 secret_key"), error.message)
+                assertEquals("plain-key", apiKey())
+                assertEquals("plain-pw", password())
+            }
+        }
     }
 
     @Test

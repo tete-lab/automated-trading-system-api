@@ -1,9 +1,8 @@
 services:
   backend:
     container_name: ats-backend  # 컨테이너 이름 (ATS: Automated Trading System)
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ats-backend:current  # deploy/deploy.sh가 만들고 태그를 붙인다. 이 파일로는 빌드하지 않는다.
+    pull_policy: never
     ports:
       - "8002:8080"  # 호스트:8002 -> 컨테이너:8080
     restart: always

@@ -16,6 +16,14 @@ java {
 	}
 }
 
+// Spring Boot 3.5.16이 정한 버전에 알려진 취약점이 있어 올린다. Spring Boot를 올릴 때 더 높은 버전이 들어 있으면 지운다.
+extra["tomcat.version"] = "10.1.63"
+extra["jackson-bom.version"] = "2.21.10"
+extra["httpclient5.version"] = "5.6.6"
+extra["httpcore5.version"] = "5.4.4"
+extra["commons-lang3.version"] = "3.18.0"
+extra["log4j2.version"] = "2.25.6"
+
 repositories {
 	mavenCentral()
 }
@@ -44,7 +52,7 @@ dependencies {
 	implementation("org.springframework.boot:spring-boot-starter-validation")
 
 	// CSV
-	implementation("com.opencsv:opencsv:5.9")
+	implementation("com.opencsv:opencsv:5.12.0")
 
 	// MySQL
 	runtimeOnly("com.mysql:mysql-connector-j")
@@ -66,6 +74,14 @@ dependencies {
 	testRuntimeOnly("com.h2database:h2") // 테스트와 로컬 확인용. 운영 jar에는 들어가지 않는다.
 	testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     implementation(kotlin("stdlib"))
+}
+
+// 배포 전 검사용 main(ConfigCheck)도 있으므로 서버의 main을 정해 둔다.
+tasks.bootJar {
+	mainClass.set("com.ats.server.AutomatedTradingSystemApiApplicationKt")
+}
+tasks.bootRun {
+	mainClass.set("com.ats.server.AutomatedTradingSystemApiApplicationKt")
 }
 
 kotlin {

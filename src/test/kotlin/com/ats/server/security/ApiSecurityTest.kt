@@ -7,7 +7,6 @@ import com.ats.server.domain.sysconfig.entity.SysConfig
 import com.ats.server.domain.sysconfig.repository.SysConfigRepository
 import com.ats.server.domain.token.entity.Token
 import com.ats.server.domain.token.repository.TokenRepository
-import com.ats.server.global.security.LoginAttemptLimiter
 import com.ats.server.global.security.isPasswordHash
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.hamcrest.Matchers.containsString
@@ -45,7 +44,6 @@ class ApiSecurityTest @Autowired constructor(
     private val tokens: TokenRepository,
     private val encoder: PasswordEncoder,
     private val jdbc: JdbcTemplate,
-    private val limiter: LoginAttemptLimiter,
 ) {
     private val password = "correct-horse-1"
 
@@ -59,7 +57,6 @@ class ApiSecurityTest @Autowired constructor(
     @AfterEach
     fun cleanUp() {
         accounts.deleteAll(); members.deleteAll(); configs.deleteAll(); tokens.deleteAll()
-        limiter.reset("a@test.dev")
     }
 
     private fun call(method: String, path: String, token: String? = null, body: Any? = null) =
@@ -125,6 +122,29 @@ class ApiSecurityTest @Autowired constructor(
         repeat(5) { call("POST", "/api/v1/auth/login", body = wrong).andExpect(status().isUnauthorized) }
         call("POST", "/api/v1/auth/login", body = mapOf("email" to "a@test.dev", "password" to password))
             .andExpect(status().isTooManyRequests)
+    }
+
+    @Test
+    fun `72바이트가 넘는 예전 평문 비밀번호로도 로그인된다`() {
+        val long = "비밀번호".repeat(20)
+        members.save(Member(email = "long@test.dev", password = long, name = "long"))
+        repeat(2) {
+            call("POST", "/api/v1/auth/login", body = mapOf("email" to "long@test.dev", "password" to long)).andExpect(status().isOk)
+        }
+        assertTrue(isPasswordHash(members.findByEmail("long@test.dev")!!.password))
+    }
+
+    @Test
+    fun `암호문 표시로 시작하는 키는 저장하지 않는다`() {
+        val token = login("a@test.dev")
+        val id = createAccount(token)
+        val fake = " enc:v1:broken"
+        call("POST", "/api/v1/accounts", token, mapOf("accountNum" to "2", "apiKey" to fake)).andExpect(status().isBadRequest)
+        call("PUT", "/api/v1/accounts/$id", token, mapOf("secretKey" to fake)).andExpect(status().isBadRequest)
+        call("GET", "/api/v1/accounts", token).andExpect(status().isOk).andExpect(jsonPath("$.length()").value(1))
+
+        val admin = login("admin@test.dev")
+        call("POST", "/api/v1/sys-config", admin, mapOf("configCode" to "KRX_API_KEY", "configValue" to fake)).andExpect(status().isBadRequest)
     }
 
     @Test

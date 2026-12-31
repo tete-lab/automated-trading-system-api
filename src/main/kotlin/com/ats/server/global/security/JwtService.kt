@@ -28,9 +28,8 @@ class JwtConfig(@Value("\${jwt.secret:}") secret: String) {
     private val key: SecretKey
 
     init {
-        val bytes = secret.toByteArray()
-        require(bytes.size >= 32) { "JWT_SECRET은 32자 이상이어야 합니다. (만드는 방법: openssl rand -base64 48)" }
-        key = SecretKeySpec(bytes, "HmacSHA256")
+        requireValidSecret(secret)
+        key = SecretKeySpec(secret.toByteArray(), "HmacSHA256")
     }
 
     @Bean
@@ -41,6 +40,11 @@ class JwtConfig(@Value("\${jwt.secret:}") secret: String) {
         NimbusJwtDecoder.withSecretKey(key).macAlgorithm(MacAlgorithm.HS256).build().apply {
             setJwtValidator(DelegatingOAuth2TokenValidator(JwtValidators.createDefaultWithIssuer(ISSUER)))
         }
+
+    companion object {
+        fun requireValidSecret(secret: String) =
+            require(secret.toByteArray().size >= 32) { "JWT_SECRET은 32자 이상이어야 합니다. (만드는 방법: openssl rand -hex 32)" }
+    }
 }
 
 data class IssuedJwt(val value: String, val expiresAt: Instant)

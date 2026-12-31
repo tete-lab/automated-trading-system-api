@@ -1,5 +1,9 @@
 package com.ats.server.global.config
 
+import com.ats.server.global.crypto.SecretCipher
+import com.ats.server.global.migration.SecretMigration
+import com.ats.server.global.security.AdminBootstrap
+import com.ats.server.global.security.JwtConfig
 import org.apache.commons.logging.Log
 import org.springframework.boot.SpringApplication
 import org.springframework.boot.env.EnvironmentPostProcessor
@@ -13,7 +17,7 @@ import org.springframework.core.env.MapPropertySource
  *
  * 1. 운영(prd)이 아니면 원격 DB에 연결하지 않는다.
  * 2. 원격 DB에서는 기동만으로 테이블 구조가 바뀌지 않도록 ddl-auto를 막는다.
- * 3. 꼭 필요한 비밀값이 없으면 어떤 값이 없는지 알려주고 멈춘다.
+ * 3. 꼭 필요한 비밀값이 없거나 형식이 틀리면 이유를 알려주고 멈춘다. (배포 전 검사 ConfigCheck도 이 검사를 쓴다)
  */
 class StartupGuard(logFactory: DeferredLogFactory) : EnvironmentPostProcessor, Ordered {
 
@@ -40,6 +44,19 @@ class StartupGuard(logFactory: DeferredLogFactory) : EnvironmentPostProcessor, O
         check(missing.isEmpty()) {
             "필수 환경변수가 없습니다: ${missing.joinToString { it.second }}. .env.example 을 참고해 값을 넣어주세요."
         }
+        requireValidFormats(environment)
+    }
+
+    // 형식이 틀리면 빈을 만들 때도 멈추지만, 여러 개가 틀렸을 때 한 번에 알려주려고 여기서 모아 검사한다.
+    private fun requireValidFormats(environment: ConfigurableEnvironment) {
+        fun value(property: String) = environment.getProperty(property).orEmpty()
+        val problems = listOf<() -> Unit>(
+            { JwtConfig.requireValidSecret(value("jwt.secret")) },
+            { SecretCipher.decodeKey(value("ats.encryption.key")) },
+            { AdminBootstrap.requireValid(value("ats.admin.email"), value("ats.admin.password")) },
+            { SecretMigration.Mode.parse(value("ats.data.migration")) },
+        ).mapNotNull { check -> runCatching(check).exceptionOrNull()?.message }
+        check(problems.isEmpty()) { "환경변수 형식이 틀렸습니다. ${problems.joinToString(" ")}" }
     }
 
     private fun blockSchemaChanges(environment: ConfigurableEnvironment) {

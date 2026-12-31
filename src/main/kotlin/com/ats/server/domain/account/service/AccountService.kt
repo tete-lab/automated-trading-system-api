@@ -6,6 +6,7 @@ import com.ats.server.domain.account.dto.AccountUpdateReq
 import com.ats.server.domain.account.entity.MemberAccount
 import com.ats.server.domain.account.repository.MemberAccountRepository
 import com.ats.server.domain.member.repository.MemberRepository
+import com.ats.server.global.crypto.SecretCipher
 import com.ats.server.global.error.BadRequestException
 import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
@@ -17,7 +18,8 @@ import org.springframework.web.server.ResponseStatusException
 @Transactional(readOnly = true)
 class AccountService(
     private val accountRepository: MemberAccountRepository,
-    private val memberRepository: MemberRepository
+    private val memberRepository: MemberRepository,
+    private val cipher: SecretCipher,
 ) {
     @Transactional
     fun createAccount(memberId: Long, req: AccountCreateReq): Long {
@@ -28,8 +30,8 @@ class AccountService(
             member = member,
             accountNum = req.accountNum.trim(),
             accountName = req.accountName?.trim(),
-            apiKey = req.apiKey.blankToNull(),
-            secretKey = req.secretKey.blankToNull(),
+            apiKey = req.apiKey.toKey(),
+            secretKey = req.secretKey.toKey(),
             buyRsi = req.buyRsi,
             sellRsi = req.sellRsi,
             isVirtual = req.isVirtual,
@@ -45,8 +47,8 @@ class AccountService(
     fun updateAccount(memberId: Long, accountId: Long, req: AccountUpdateReq): AccountRes {
         val account = findMine(memberId, accountId)
         req.accountName?.let { account.accountName = it.trim() }
-        req.apiKey.blankToNull()?.let { account.apiKey = it }
-        req.secretKey.blankToNull()?.let { account.secretKey = it }
+        req.apiKey.toKey()?.let { account.apiKey = it }
+        req.secretKey.toKey()?.let { account.secretKey = it }
         req.buyRsi?.let { account.buyRsi = it }
         req.sellRsi?.let { account.sellRsi = it }
         req.isVirtual?.let { account.isVirtual = it }
@@ -75,5 +77,5 @@ class AccountService(
         hasApiKey = !account.apiKey.isNullOrBlank() && !account.secretKey.isNullOrBlank()
     )
 
-    private fun String?.blankToNull(): String? = this?.trim()?.ifEmpty { null }
+    private fun String?.toKey(): String? = this?.trim()?.ifEmpty { null }?.also(cipher::requirePlainInput)
 }

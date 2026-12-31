@@ -5,7 +5,7 @@ import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 
-/** 같은 이메일로 5번 틀리면 5분 동안 로그인을 막는다. 서버가 한 대라서 메모리에만 둔다. */
+/** 같은 대상(회원, 없는 회원이면 이메일)으로 5번 틀리면 5분 동안 로그인을 막는다. 서버가 한 대라서 메모리에만 둔다. */
 @Component
 class LoginAttemptLimiter {
     internal var clock: Clock = Clock.systemUTC()
@@ -17,27 +17,25 @@ class LoginAttemptLimiter {
     }
 
     @Synchronized
-    fun isBlocked(email: String): Boolean {
-        val found = attempts[key(email)] ?: return false
+    fun isBlocked(key: String): Boolean {
+        val found = attempts[key] ?: return false
         if (found.last.plus(WINDOW).isBefore(clock.instant())) {
-            attempts.remove(key(email))
+            attempts.remove(key)
             return false
         }
         return found.count >= MAX_FAILURES
     }
 
     @Synchronized
-    fun recordFailure(email: String) {
-        val previous = attempts[key(email)]?.count ?: 0
-        attempts[key(email)] = Attempts(previous + 1, clock.instant())
+    fun recordFailure(key: String) {
+        val previous = attempts[key]?.count ?: 0
+        attempts[key] = Attempts(previous + 1, clock.instant())
     }
 
     @Synchronized
-    fun reset(email: String) {
-        attempts.remove(key(email))
+    fun reset(key: String) {
+        attempts.remove(key)
     }
-
-    private fun key(email: String) = email.trim().lowercase()
 
     companion object {
         const val MAX_FAILURES = 5
