@@ -15,18 +15,22 @@ check_config() {
     -cp app.jar org.springframework.boot.loader.launch.PropertiesLauncher </dev/null
 }
 
-# 암호화 이전 버전은 암호화된 키를 읽지 못한다. 그 버전으로 되돌릴 때는 decrypt가 끝났는지 먼저 확인한다.
-check_rollback() {
-  local labels decrypt_mode decrypted
-  labels=$(docker image inspect -f '{{json .Config.Labels}}' "$1")
-  case "$labels" in *'"ats.encrypted-keys"'*) return 0 ;; esac
-  if [ "${ATS_NEVER_ENCRYPTED:-}" = yes ]; then return 0; fi
-  # 값은 출력하지 않고 개수만 센다.
+# 그 이미지가 지금 DB의 증권사 키를 읽을 수 있는지 확인한다. 암호화 이전 버전은 암호화된 키를 읽지 못한다.
+reads_current_data() {
+  local running decrypt_mode decrypted
+  if supports_encryption "$1" || [ "${ATS_NEVER_ENCRYPTED:-}" = yes ]; then return 0; fi
+  running=$(docker inspect -f '{{.Image}}' "$CONTAINER" 2>/dev/null) || return 1
+  # 지금도 암호화 이전 버전이 돌고 있으면 DB는 평문이다.
+  if ! supports_encryption "$running"; then return 0; fi
+  # decrypt가 끝났는지 본다. 값은 출력하지 않고 개수만 센다.
   decrypt_mode=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" | grep -cix 'ATS_DATA_MIGRATION=decrypt' || true)
   decrypted=$(docker logs "$CONTAINER" 2>&1 | grep -c '건을 평문으로 되돌렸습니다' || true)
-  if [ "$decrypt_mode" = 0 ] || [ "$decrypted" = 0 ]; then
-    echo "이전 버전은 암호화된 증권사 키를 읽지 못합니다. 먼저 .env의 ATS_DATA_MIGRATION을 decrypt로 바꾸고"
-    echo "docker compose up -d 를 실행해 로그의 '평문으로 되돌렸습니다'를 확인한 뒤 다시 실행하세요."
-    return 1
-  fi
+  [ "$decrypt_mode" != 0 ] && [ "$decrypted" != 0 ]
 }
+supports_encryption() {
+  local labels
+  labels=$(docker image inspect -f '{{json .Config.Labels}}' "$1")
+  case "$labels" in *'"ats.encrypted-keys"'*) return 0 ;; *) return 1 ;; esac
+}
+UNREADABLE_HELP="이전 버전은 암호화된 증권사 키를 읽지 못합니다. 먼저 .env의 ATS_DATA_MIGRATION을 decrypt로 바꾸고
+docker compose up -d 를 실행해 로그의 '평문으로 되돌렸습니다'를 확인한 뒤 다시 실행하세요."

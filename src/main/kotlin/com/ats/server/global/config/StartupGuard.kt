@@ -11,6 +11,7 @@ import org.springframework.boot.logging.DeferredLogFactory
 import org.springframework.core.Ordered
 import org.springframework.core.env.ConfigurableEnvironment
 import org.springframework.core.env.MapPropertySource
+import java.net.URI
 
 /**
  * 서버가 DB에 붙기 전에 설정을 검사한다.
@@ -28,7 +29,7 @@ class StartupGuard(logFactory: DeferredLogFactory) : EnvironmentPostProcessor, O
 
     override fun postProcessEnvironment(environment: ConfigurableEnvironment, application: SpringApplication) {
         val production = PRODUCTION_PROFILE in environment.activeProfiles
-        val dbUrl = environment.getProperty("spring.datasource.url").orEmpty()
+        val dbUrl = read(environment, "spring.datasource.url")
 
         if (dbUrl.isNotBlank() && !isLocalDatabase(dbUrl)) {
             check(production) {
@@ -39,25 +40,52 @@ class StartupGuard(logFactory: DeferredLogFactory) : EnvironmentPostProcessor, O
         }
 
         val missing = requiredSettings(production).filter { (property, _) ->
-            environment.getProperty(property).isNullOrBlank()
+            read(environment, property).isBlank()
         }
         check(missing.isEmpty()) {
-            "필수 환경변수가 없습니다: ${missing.joinToString { it.second }}. .env.example 을 참고해 값을 넣어주세요."
+            "필수 환경변수가 없거나 읽을 수 없습니다: ${missing.joinToString { it.second }}. .env.example 을 참고해 값을 넣어주세요."
         }
-        requireValidFormats(environment)
+        requireValidFormats(environment, production)
     }
 
+    // 값 안의 ${이름}을 풀 수 없으면 Spring의 오류 문구에 값이 통째로 들어가므로, 없는 값으로 보고 이름만 알려준다.
+    private fun read(environment: ConfigurableEnvironment, property: String): String =
+        runCatching { environment.getProperty(property) }.getOrNull().orEmpty()
+
     // 형식이 틀리면 빈을 만들 때도 멈추지만, 여러 개가 틀렸을 때 한 번에 알려주려고 여기서 모아 검사한다.
-    private fun requireValidFormats(environment: ConfigurableEnvironment) {
-        fun value(property: String) = environment.getProperty(property).orEmpty()
-        val problems = listOf<() -> Unit>(
+    private fun requireValidFormats(environment: ConfigurableEnvironment, production: Boolean) {
+        fun value(property: String) = read(environment, property)
+        val checks = listOf<() -> Unit>(
             { JwtConfig.requireValidSecret(value("jwt.secret")) },
             { SecretCipher.decodeKey(value("ats.encryption.key")) },
             { AdminBootstrap.requireValid(value("ats.admin.email"), value("ats.admin.password")) },
             { SecretMigration.Mode.parse(value("ats.data.migration")) },
-        ).mapNotNull { check -> runCatching(check).exceptionOrNull()?.message }
-        check(problems.isEmpty()) { "환경변수 형식이 틀렸습니다. ${problems.joinToString(" ")}" }
+        ) + if (production) productionFormatChecks(::value) else emptyList()
+        val problems = checks.mapNotNull { check -> runCatching(check).exceptionOrNull()?.message }
+        check(problems.isEmpty()) { "설정이 틀렸습니다. ${problems.joinToString(" ")}" }
     }
+
+    // 운영 설정 파일이 비었거나 메일 주소가 틀리면 교체한 뒤나 18시 메일 때에야 드러나므로 미리 막는다. 값은 알려주지 않는다.
+    private fun productionFormatChecks(value: (String) -> String) = listOf<() -> Unit>(
+        {
+            require(value("spring.datasource.url").startsWith("jdbc:")) {
+                "application-prd.yml의 spring.datasource.url에 jdbc:로 시작하는 DB 주소가 필요합니다."
+            }
+        },
+        {
+            val wrong = API_URLS.filterNot { isHttpUrl(value(it)) }
+            require(wrong.isEmpty()) { "application-prd.yml에 http(s) 주소가 필요합니다: ${wrong.joinToString()}." }
+        },
+        { require(isEmail(value("mail.username"))) { "MAIL_USERNAME은 이메일 주소여야 합니다." } },
+        {
+            require(value("mail.recipients").split(",").all { isEmail(it.trim()) }) {
+                "MAIL_RECIPIENTS는 이메일 주소를 쉼표로 구분해 적어야 합니다."
+            }
+        },
+    )
+
+    private fun isHttpUrl(value: String): Boolean =
+        runCatching { URI(value) }.getOrNull()?.let { it.scheme in setOf("http", "https") && !it.host.isNullOrBlank() } ?: false
 
     private fun blockSchemaChanges(environment: ConfigurableEnvironment) {
         val configured = SCHEMA_PROPERTIES.mapNotNull { environment.getProperty(it) }
@@ -90,6 +118,19 @@ class StartupGuard(logFactory: DeferredLogFactory) : EnvironmentPostProcessor, O
             "spring.jpa.properties.hibernate.hbm2ddl.auto",
             "spring.jpa.properties.jakarta.persistence.schema-generation.database.action",
         )
+        // 기본값이 없어 하나라도 빠지면 서버가 뜨지 않는 주소
+        private val API_URLS = listOf(
+            "api.kis.base-url",
+            "api.kis.mock-base-url",
+            "api.kiwoom.base-url",
+            "api.kiwoom.mock-base-url",
+            "api.krx.base-url",
+            "api.public-data.base-url",
+        )
+        private val EMAIL = Regex("""[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+""")
+
+        fun isEmail(value: String): Boolean = EMAIL.matches(value)
+
         private val LOCAL_HOSTS = setOf("localhost", "127.0.0.1", "[::1]", "::1")
 
         fun isLocalDatabase(url: String): Boolean {

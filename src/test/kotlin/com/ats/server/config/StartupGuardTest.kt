@@ -14,7 +14,10 @@ import kotlin.test.assertTrue
 class StartupGuardTest {
     private val remote = "jdbc:mysql://db.example.com:3306/ats"
     private val secrets = mapOf("jwt.secret" to "j".repeat(32), "ats.encryption.key" to "A".repeat(43) + "=")
-    private val mail = mapOf("mail.username" to "x", "mail.password" to "x", "mail.recipients" to "x")
+    private val mail = mapOf("mail.username" to "m@test.dev", "mail.password" to "x", "mail.recipients" to "a@test.dev, b@test.dev")
+    private val apiUrls = listOf("kis.base-url", "kis.mock-base-url", "kiwoom.base-url", "kiwoom.mock-base-url", "krx.base-url", "public-data.base-url")
+        .associate { "api.$it" to "https://api.example.com" }
+    private val production = secrets + mail + apiUrls + ("spring.datasource.url" to remote)
 
     private fun start(profile: String?, values: Map<String, String>): MockEnvironment {
         val env = MockEnvironment()
@@ -38,8 +41,7 @@ class StartupGuardTest {
     fun `운영에서는 설정 파일에 update가 있어도 테이블 구조를 바꾸지 않는다`() {
         val env = start(
             "prd",
-            secrets + mail + mapOf(
-                "spring.datasource.url" to remote,
+            production + mapOf(
                 "spring.jpa.hibernate.ddl-auto" to "update",
                 "spring.jpa.properties.hibernate.hbm2ddl.auto" to "create",
                 "spring.jpa.generate-ddl" to "true",
@@ -63,9 +65,33 @@ class StartupGuardTest {
             "jwt.secret" to "short-jwt", "ats.encryption.key" to "not-base64!", "ats.admin.email" to "a@test.dev",
             "ats.admin.password" to "short-pw", "ats.data.migration" to "encrpyt",
         )
-        val message = assertThrows<IllegalStateException> { start("prd", mail + wrong) }.message!!
+        val message = assertThrows<IllegalStateException> { start("prd", production + wrong) }.message!!
         listOf("JWT_SECRET", "ATS_ENCRYPTION_KEY", "ATS_ADMIN_PASSWORD", "ATS_DATA_MIGRATION").forEach { assertTrue(message.contains(it), it) }
         wrong.values.forEach { assertFalse(message.contains(it)) }
+    }
+
+    @Test
+    fun `운영 설정이 비었거나 메일 주소가 틀리면 시작하지 않고, 값은 보여주지 않는다`() {
+        assertDoesNotThrow { start("prd", production) }
+        val empty = assertThrows<IllegalStateException> { start("prd", secrets + mail) }.message!! // 빈 application-prd.yml
+        (apiUrls.keys + "spring.datasource.url").forEach { assertTrue(empty.contains(it), it) }
+
+        val wrong = listOf(
+            "spring.datasource.url" to "db.hidden.example:3306/ats",
+            "api.kis.base-url" to "hidden.example",
+            "api.krx.base-url" to "\${HIDDEN}",
+            "mail.username" to "hidden",
+            "mail.recipients" to "hidden1@test.dev;hidden2@test.dev",
+            "mail.recipients" to "hidden@test.dev,",
+            "ats.admin.email" to "hidden",
+        )
+        for ((name, value) in wrong) {
+            val message = assertThrows<IllegalStateException>(name) {
+                start("prd", production + ("ats.admin.password" to if (name == "ats.admin.email") "long-enough-pw" else "") + (name to value))
+            }.message!!
+            assertTrue(message.contains(name) || message.contains(name.replace('.', '_').uppercase()), message)
+            assertFalse(message.contains("hidden", ignoreCase = true), message)
+        }
     }
 
     @Test
