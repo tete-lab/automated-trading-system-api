@@ -84,6 +84,11 @@ tasks.bootRun {
 	mainClass.set("com.ats.server.AutomatedTradingSystemApiApplicationKt")
 }
 
+// -Pdemo를 붙이면 가짜 증권사와 지어낸 종목이 들어간 화면 확인용 서버를 띄운다.
+tasks.bootTestRun {
+	mainClass.set(if (project.hasProperty("demo")) "com.ats.server.DemoApplicationKt" else "com.ats.server.LocalH2ApplicationKt")
+}
+
 kotlin {
 	compilerOptions {
 		freeCompilerArgs.addAll("-Xjsr305=strict")

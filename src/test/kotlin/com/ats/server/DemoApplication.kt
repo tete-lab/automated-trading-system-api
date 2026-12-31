@@ -1,0 +1,69 @@
+package com.ats.server
+
+import com.ats.server.domain.trade.entity.TradeMode
+import com.ats.server.domain.trade.entity.TradeSetting
+import com.ats.server.domain.trade.repository.TradeSettingRepository
+import com.ats.server.domain.trade.service.BrokerSyncService
+import com.ats.server.domain.trade.service.KisMarketService
+import com.ats.server.domain.trade.service.SignalService
+import com.ats.server.domain.trade.service.TradeExecutor
+import com.ats.server.support.FakeBrokers.Holding
+import com.ats.server.support.FakeBrokers.OrderBehavior
+import com.ats.server.support.TradeFixture
+import com.ats.server.support.TradeTestConfig
+import org.springframework.boot.ApplicationRunner
+import org.springframework.boot.fromApplication
+import org.springframework.boot.test.context.TestConfiguration
+import org.springframework.boot.with
+import org.springframework.context.annotation.Bean
+import java.time.DayOfWeek
+import java.time.LocalDate
+import kotlin.concurrent.thread
+
+/**
+ * 자동매매 화면 확인용 서버: ./gradlew bootTestRun -Pdemo
+ * 메모리 DB, 이 컴퓨터에만 뜨는 가짜 키움/한투, 지어낸 종목을 쓴다. 시각은 늘 거래일 오전 10시부터 흐른다.
+ * 로그인: demo@test.dev / correct-horse-1
+ */
+@TestConfiguration
+class DemoData {
+    @Bean
+    fun seed(
+        fixture: TradeFixture, settings: TradeSettingRepository, market: KisMarketService, broker: BrokerSyncService, signals: SignalService, executor: TradeExecutor,
+    ) = ApplicationRunner {
+        val base = generateSequence(LocalDate.now().minusDays(1)) { it.minusDays(1) }.first { it.dayOfWeek < DayOfWeek.SATURDAY }
+        val today = generateSequence(base.plusDays(1)) { it.plusDays(1) }.first { it.dayOfWeek < DayOfWeek.SATURDAY }
+        val clock = TradeTestConfig.clock
+        val fake = TradeTestConfig.fake
+        clock.now = today.atTime(10, 0)
+        fixture.systemKeys()
+        market.refreshCalendar()
+
+        val member = fixture.member("demo@test.dev")
+        val account = fixture.account(member)
+        fixture.account(member, virtual = false, key = "fake-live-key", number = "5000-0002")
+        fixture.stock("900010", "가상골든전자", TradeFixture.golden(), 9_000_000, lastDate = base)
+        fixture.stock("900011", "가상미체결중공업", TradeFixture.golden(20_000.0), 8_000_000, lastDate = base)
+        fixture.stock("900012", "가상응답없음바이오", TradeFixture.golden(15_000.0), 7_000_000, lastDate = base)
+        fixture.stock("900030", "가상데드물산", TradeFixture.dead(), 6_000_000, lastDate = base)
+        repeat(52) { fixture.stock("8%05d".format(it), "가상종목$it", TradeFixture.flat(5_000L + it * 100), 100_000, lastDate = base) }
+        fixture.stock("700001", "가상 지수 ETF", TradeFixture.golden(10_000.0), 1_000, master = false, lastDate = base)
+        fake.holdings["900030"] = Holding(7, "가상데드물산", 19_000)
+        fake.holdings["700001"] = Holding(20, "가상 지수 ETF", 5_000)
+        fake.behaviors["900011"] = OrderBehavior.KEEP_OPEN
+        fake.behaviors["900012"] = OrderBehavior.HANG_WITHOUT_ACCEPT
+
+        val id = account.memberAccountId!!
+        settings.save(TradeSetting(id, TradeMode.MOCK, updatedAt = clock.now).apply { dailyBuyAmount = 2_000_000 })
+        broker.sync(id)
+        signals.analyze(id)
+        executor.run(id)
+        broker.sync(id)
+        thread(isDaemon = true) { while (true) { Thread.sleep(1000); clock.now = clock.now.plusSeconds(1) } }
+    }
+}
+
+fun main(args: Array<String>) {
+    fromApplication<AutomatedTradingSystemApiApplication>().with(TradeTestConfig::class, DemoData::class)
+        .run("--spring.config.location=classpath:/ats-test.yml", *TradeTestConfig.properties().map { "--${it.key}=${it.value}" }.toTypedArray(), *args)
+}

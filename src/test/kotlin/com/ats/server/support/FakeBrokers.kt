@@ -46,6 +46,8 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     val holidays = CopyOnWriteArrayList<LocalDate>()
 
     @Volatile var behavior = OrderBehavior.FILL
+    /** 종목마다 다르게 답할 때 */
+    val behaviors = ConcurrentHashMap<String, OrderBehavior>()
     @Volatile var cash = 10_000_000L
     @Volatile var quoteAgeSeconds = 1L
     @Volatile var kiwoomReadFails = false
@@ -69,7 +71,7 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
 
     fun reset() {
         calls.clear(); holdings.clear(); orders.clear(); prices.clear(); basePrices.clear(); names.clear(); adjustedBars.clear(); holidays.clear()
-        behavior = OrderBehavior.FILL; cash = 10_000_000; quoteAgeSeconds = 1; kiwoomReadFails = false; rejectNextToken = false; riskFlags = emptyMap()
+        behaviors.clear(); behavior = OrderBehavior.FILL; cash = 10_000_000; quoteAgeSeconds = 1; kiwoomReadFails = false; rejectNextToken = false; riskFlags = emptyMap()
     }
 
     fun orderCalls(server: String? = null) = calls.filter { it.api in ORDER_APIS && (server == null || it.server == server) }
@@ -138,14 +140,14 @@ class FakeBrokers(private val clock: Clock) : AutoCloseable {
     }
 
     private fun order(exchange: HttpExchange, api: String, body: JsonNode) {
-        val behavior = behavior
+        val code = body["stk_cd"].asText()
+        val behavior = behaviors[code] ?: behavior
         when (behavior) {
             OrderBehavior.REJECT -> return reply(exchange, mapOf("return_code" to 20, "return_msg" to "매수증거금이 부족합니다"))
             OrderBehavior.TOO_MANY -> return reply(exchange, mapOf("return_code" to 5, "return_msg" to "허용된 요청 개수를 초과하였습니다[1700]"), 429)
             OrderBehavior.HANG_WITHOUT_ACCEPT -> { Thread.sleep(2_000); return exchange.close() }
             else -> Unit
         }
-        val code = body["stk_cd"].asText()
         val number = sequence.incrementAndGet().toString()
         if (api == "kt10003") {
             orders.first { it.no == body["orig_ord_no"].asText().trimStart('0') }.remaining = 0

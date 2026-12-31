@@ -51,6 +51,9 @@ com.ats.server
 # DB 없이 확인 (메모리 DB, 외부 호출 없음)
 ATS_ADMIN_EMAIL=admin@test.dev ATS_ADMIN_PASSWORD=<10자 이상> ./gradlew bootTestRun
 
+# 자동매매 화면 확인 (메모리 DB, 가짜 키움/한투, 지어낸 종목. 로그인: demo@test.dev / correct-horse-1)
+./gradlew bootTestRun -Pdemo
+
 # 로컬 MySQL 사용
 export JWT_SECRET=$(openssl rand -hex 32) ATS_ENCRYPTION_KEY=$(openssl rand -base64 32) LOCAL_DB_PASSWORD=...
 SPRING_PROFILES_ACTIVE=local ./gradlew bootRun
@@ -119,6 +122,31 @@ bash /home/ubuntu/automated-trading-system-api/deploy/deploy.sh rollback
 자동 복구는 새 서버가 정상으로 확인되기 전에만 일어나고 배포 중에는 암호화를 하지 않으므로 decrypt가 필요 없습니다.
 
 배포 스크립트 확인: `bash deploy/test.sh` (임시 폴더와 가짜 docker로 실행)
+
+# 🤖 자동매매 (2단계)
+시세는 한투, 주문과 잔고는 키움을 씁니다. **배포해도 기본은 꺼져 있고**, 계좌마다 화면에서 모드를 켜야 주문합니다.
+
+| 단계 | 필요한 것 |
+|---|---|
+| 분석과 모의 실행(기록만) | `.env`의 `ATS_AUTOTRADE_ENABLED=true`, 화면에서 "모의 실행" |
+| 키움 모의투자 주문 | 위 + 모의투자용 앱 키를 넣은 "모의투자 계좌", 화면에서 "키움 모의투자" |
+| 실거래 주문 | 위 + `.env`의 `ATS_LIVE_TRADING_ENABLED=true` + 실계좌 앱 키 + 화면에서 계좌번호를 입력해 확인 |
+
+- **분석**: 평일 18:15(장 전 08:20에 한 번 더). 내 거래 종목(보유, 최근 30일 주문)과 거래대금 상위 50종목을 확정된 일봉으로 봅니다.
+  종목 마스터에는 주식만 있어 상위 50에 ETF와 ETN은 들어가지 않습니다. 직접 산 ETF는 추이만 보고 새로 사지 않습니다.
+- **주문**: 다음 거래일 09:05~15:15에 1분마다 확인합니다. 매수는 골든크로스나 과매도, 매도는 데드크로스나 과매수입니다. 매도는 기본적으로 자동매매가 산 수량만 합니다.
+- **한도**: 1회 50만 원, 하루 매수 100만 원, 하루 10건, 종목당 50만 원, 5종목, 하루 손실 10만 원이 기본이고 설정 화면에서 바꿉니다. 수수료와 세금은 손익에 넣지 않습니다.
+- **확인 필요**: 주문 응답을 못 받으면 다시 보내지 않고 키움 주문내역으로 맞춥니다. 맞추지 못한 주문은 키움에서 직접 확인한 뒤 화면에서 정리합니다.
+- **즉시 정지**는 새 주문만 막습니다. 이미 접수된 주문은 화면이나 키움에서 취소합니다.
+- 수능일처럼 장 시간이 다른 날은 `market_day`의 `open_time`, `close_time`을 직접 넣습니다. 새해 첫 거래일은 10시에 여는 것으로 처리합니다.
+- 키움 앱 키는 이 서버의 IP를 등록해야 쓸 수 있고, 실거래와 모의투자 키가 다릅니다.
+
+## 배포와 되돌리기
+1. DB를 백업하고 `db/002_autotrade.sql`을 실행한 뒤 배포합니다. 이전 버전 서버에는 영향이 없습니다.
+2. 증권사 토큰도 이 버전부터 암호화해 저장합니다. 새로 받는 토큰은 바로 암호화되고, 남은 평문은 `ATS_DATA_MIGRATION=encrypt`로 옮깁니다.
+3. **1단계 버전으로 되돌리면(자동 복구 포함) `DELETE FROM token;`을 실행합니다.** 1단계 버전은 암호화된 토큰을 읽지 못합니다. 토큰은 필요할 때 다시 발급됩니다.
+   되돌리기 전에 자동매매를 정지하고 키움에 미체결 주문이 없는지 확인합니다. 순서는 `db/002_autotrade_rollback.sql`에 있습니다.
+4. `ATS_ENCRYPTION_KEY`를 바꿨을 때도 `token`을 비웁니다.
 
 # 📚 API Documentation
 서버 실행 후 아래 주소에서 API 명세를 확인할 수 있습니다.

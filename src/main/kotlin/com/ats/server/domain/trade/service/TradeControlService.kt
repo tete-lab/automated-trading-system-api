@@ -3,7 +3,10 @@ package com.ats.server.domain.trade.service
 import com.ats.server.domain.account.entity.MemberAccount
 import com.ats.server.domain.account.repository.MemberAccountRepository
 import com.ats.server.domain.trade.dto.TradeSettingDto
+import com.ats.server.domain.trade.entity.CrossBasis
 import com.ats.server.domain.trade.entity.OrderStatus
+import com.ats.server.domain.trade.entity.OrderType
+import com.ats.server.domain.trade.entity.SellScope
 import com.ats.server.domain.trade.entity.TradeMode
 import com.ats.server.domain.trade.entity.TradeOrder
 import com.ats.server.domain.trade.entity.TradeSetting
@@ -78,8 +81,16 @@ class TradeControlService(
             setting.maxPositions = req.maxPositions
             setting.dailyLossLimit = req.dailyLossLimit
             setting.maxQuoteAgeSec = req.maxQuoteAgeSec
-            logs.event(accountId, setting.mode, "SETTING_CHANGED", "설정 변경: $req")
+            logs.event(accountId, setting.mode, "SETTING_CHANGED", describe(req))
         }
+    }
+
+    private fun describe(req: TradeSettingDto): String {
+        val cross = if (req.crossBasis == CrossBasis.SMA) "이동평균 ${req.shortPeriod}/${req.longPeriod}일" else "MACD"
+        val scope = if (req.sellScope == SellScope.ALL) "계좌 전체 보유" else "자동매매분만"
+        return "규칙 변경: $cross, RSI(${req.rsiPeriod}) ${req.buyRsi}/${req.sellRsi}, 매수 ${req.buyCombine}, 매도 ${req.sellCombine}, " +
+            "매도 대상 $scope(${if (req.sellOrderType == OrderType.MARKET) "시장가" else "지정가"}), 1회 ${req.perOrderAmount}원, 하루 매수 ${req.dailyBuyAmount}원, " +
+            "하루 ${req.dailyOrderCount}건, 종목당 ${req.perStockAmount}원, 최대 ${req.maxPositions}종목, 하루 손실 ${req.dailyLossLimit}원, 시세 ${req.maxQuoteAgeSec}초"
     }
 
     fun changeMode(memberId: Long, accountId: Long, mode: TradeMode, confirmAccountNum: String?) =

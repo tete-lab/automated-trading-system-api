@@ -48,13 +48,14 @@ class TradeFixture(
         MemberAccount(member = member, accountNum = number, accountName = "테스트 계좌", apiKey = key, secretKey = "$key-secret", isVirtual = if (virtual) "Y" else "N"),
     )
 
-    /** 종가를 거꾸로 끼워 마지막 날이 BASE_DATE가 되게 한다. volume은 거래대금 순위를 정한다. */
-    fun stock(code: String, name: String, closes: List<Long>, volume: Long, master: Boolean = true) {
+    /** 마지막 종가가 lastDate의 것이 되게 넣는다. volume은 거래대금 순위를 정한다. */
+    fun stock(code: String, name: String, closes: List<Long>, volume: Long, master: Boolean = true, lastDate: LocalDate = BASE_DATE) {
         if (master) masters.save(StockMaster(code, name, "KOSPI"))
-        val days = tradingDays(closes.size)
+        val days = tradingDays(closes.size, lastDate)
         daily.saveAll(closes.mapIndexed { i, close ->
+            val open = closes[maxOf(i - 1, 0)]
             StockDaily(
-                stockCode = code, baseDate = days[i], closePrice = close.toBigDecimal(), openPrice = close.toBigDecimal(), highPrice = close.toBigDecimal(), lowPrice = close.toBigDecimal(),
+                stockCode = code, baseDate = days[i], closePrice = close.toBigDecimal(), openPrice = open.toBigDecimal(), highPrice = maxOf(open, close).toBigDecimal(), lowPrice = minOf(open, close).toBigDecimal(),
                 volume = volume, volumePrice = BigDecimal(close * volume),
             )
         })
@@ -68,7 +69,7 @@ class TradeFixture(
         val BASE_DATE: LocalDate = LocalDate.of(2026, 6, 9)
         val TRADE_DATE: LocalDate = LocalDate.of(2026, 6, 10)
 
-        fun tradingDays(count: Int): List<LocalDate> = generateSequence(BASE_DATE) { it.minusDays(1) }
+        fun tradingDays(count: Int, last: LocalDate = BASE_DATE): List<LocalDate> = generateSequence(last) { it.minusDays(1) }
             .filter { it.dayOfWeek != DayOfWeek.SATURDAY && it.dayOfWeek != DayOfWeek.SUNDAY }.take(count).toList().reversed()
 
         /** 오르내리며 조금씩 내려가다가 마지막 날 15% 오른다: 골든크로스 */
